@@ -20,7 +20,7 @@ use std::{
 };
 
 use iced::{
-    Alignment, Element, Font, Length, Subscription, Task,
+    Alignment, Element, Font, Length, Subscription, Task, Theme,
     Color,
     Point, keyboard,
     widget::{
@@ -526,7 +526,14 @@ impl App {
                             self.known_playlists.entry(p.id.clone()).or_insert_with(|| p.clone());
                         }
                         self.tracks.insert(Source::Search(q.clone()), r.tracks.clone());
+                        // Fetch the top result's cover and the artist photos.
+                        let mut urls: Vec<String> =
+                            r.artists.iter().filter_map(|a| a.image_url.clone()).collect();
+                        if let Some(top) = top_result(&q, &r) {
+                            urls.extend(top_image(&r, top));
+                        }
                         self.searches.insert(q, r);
+                        return self.fetch_images(urls);
                     }
                     Err(e) => self.status = format!("Search failed: {e}"),
                 }
@@ -836,7 +843,7 @@ impl App {
 
     /// Download covers for everything on the home page we don't have yet.
     fn fetch_home_images(&mut self) -> Task<Msg> {
-        let urls: Vec<String> = self
+        let urls = self
             .home_grid()
             .iter()
             .chain(self.home.iter())
@@ -844,11 +851,15 @@ impl App {
                 HomeEntry::Item(i) => i.image_url.clone(),
                 _ => None,
             })
-            .filter(|u| !self.images.contains_key(u))
             .collect();
+        self.fetch_images(urls)
+    }
+
+    /// Download images (by URL) we don't have and aren't already fetching.
+    fn fetch_images(&mut self, urls: Vec<String>) -> Task<Msg> {
         let mut tasks = Vec::new();
         for url in urls {
-            if self.images_pending.insert(url.clone()) {
+            if !self.images.contains_key(&url) && self.images_pending.insert(url.clone()) {
                 tasks.push(Task::perform(fetch_image(url.clone()), move |r| {
                     Msg::ImageLoaded(url.clone(), r)
                 }));
@@ -963,7 +974,7 @@ impl App {
             button(text(label).size(14))
                 .width(Length::Fill)
                 .padding([7, 12])
-                .style(button::text)
+                .style(hover_row(self.colors, false))
                 .on_press(Msg::MenuAction(action))
         };
         let mut items = column![
@@ -1079,14 +1090,19 @@ impl App {
             button(text(label.to_string()).size(14))
                 .width(Length::Fill)
                 .padding([6, 12])
-                .style(if selected { button::primary } else { button::text })
+                .style({
+                    let colors = self.colors;
+                    move |t, st| {
+                        if selected { button::primary(t, st) } else { hover_row(colors, false)(t, st) }
+                    }
+                })
                 .on_press(Msg::Navigate(View::Tracks(source)))
         };
 
         let dj = button(text("✦  DJ").size(14))
             .width(Length::Fill)
             .padding([6, 12])
-            .style(button::text)
+            .style(hover_row(self.colors, false))
             .on_press(Msg::PlayUri(DJ_URI.into()));
 
         let mut list = column![
@@ -1387,7 +1403,7 @@ impl App {
             .spacing(6),
         )
         .padding(8)
-        .style(button::text)
+        .style(hover_row(self.colors, false))
         .on_press(Self::entry_msg(e))
         .into()
     }
@@ -1401,14 +1417,136 @@ impl App {
     }
 
     fn track_list<'a>(&'a self, source: &Source, tracks: &'a [Track]) -> Element<'a, Msg> {
+        self.track_range(source, tracks, 0..tracks.len(), true)
+    }
+
+    /// Rows `range` of a list (indices stay those of the full list, so clicking
+    /// plays from the right place).
+    fn track_range<'a>(
+        &'a self,
+        source: &Source,
+        tracks: &'a [Track],
+        range: std::ops::Range<usize>,
+        album_column: bool,
+    ) -> Element<'a, Msg> {
         // On an album page every song has the same album, so skip that column.
-        let show_album = !matches!(source, Source::Album(_));
+        let show_album = album_column && !matches!(source, Source::Album(_));
         let mut list = column![].spacing(1);
-        for (i, t) in tracks.iter().enumerate() {
+        for i in range.start..range.end.min(tracks.len()) {
+            let t = &tracks[i];
             let current = t.uri == self.now.uri;
             list = list.push(track_row(i, t, current, source.clone(), show_album, &self.colors));
         }
         list.into()
+    }
+
+    /// An artist card: round photo, name, "Artist".
+    fn artist_card<'a>(&'a self, a: &'a spotify::ArtistSummary) -> Element<'a, Msg> {
+        let c = self.colors;
+        const SIZE: f32 = 130.0;
+        let photo: Element<'_, Msg> = match a.image_url.as_ref().and_then(|u| self.images.get(u)) {
+            Some(h) => image(h.clone())
+                .width(SIZE)
+                .height(SIZE)
+                .content_fit(iced::ContentFit::Cover)
+                .border_radius(SIZE / 2.0)
+                .into(),
+            None => container(space()).width(SIZE).height(SIZE).style(move |_| container::Style {
+                background: Some(Color { a: 0.08, ..c.fg }.into()),
+                border: iced::Border { radius: (SIZE / 2.0).into(), ..Default::default() },
+                ..container::Style::default()
+            }).into(),
+        };
+        button(
+            column![
+                photo,
+                text(a.name.clone()).size(14).width(SIZE),
+                text("Artist").size(12).color(c.fg_dim).width(SIZE),
+            ]
+            .spacing(6),
+        )
+        .padding(8)
+        .style(hover_row(self.colors, false))
+        .on_press(Msg::Navigate(View::Artist(a.id.clone())))
+        .into()
+    }
+
+    /// Spotify-style top result card: big cover, name, type line, play button.
+    fn top_card<'a>(&'a self, q: &str, r: &'a SearchResults, top: Top) -> Element<'a, Msg> {
+        let c = self.colors;
+        let source = Source::Search(q.to_string());
+        let (name, kind, on_open, on_play, round): (&str, String, Msg, Msg, bool) = match top {
+            Top::Artist(i) => {
+                let a = &r.artists[i];
+                (&a.name, "Artist".into(), Msg::Navigate(View::Artist(a.id.clone())),
+                 Msg::PlayUri(format!("spotify:artist:{}", a.id)), true)
+            }
+            Top::Track(i) => {
+                let t = &r.tracks[i];
+                (&t.name, format!("Song · {}", t.artists), Msg::PlayTrack(source.clone(), i),
+                 Msg::PlayTrack(source, i), false)
+            }
+            Top::Album(i) => {
+                let a = &r.albums[i];
+                (&a.name, format!("{} · {}", capitalise(&a.kind), a.artists),
+                 Msg::Navigate(View::Tracks(Source::Album(a.id.clone()))), Msg::PlayUri(a.uri.clone()), false)
+            }
+            Top::Playlist(i) => {
+                let p = &r.playlists[i];
+                let by = if p.owner.is_empty() { "Playlist".into() } else { format!("Playlist · {}", p.owner) };
+                (&p.name, by, Msg::Navigate(View::Tracks(Source::Playlist(p.id.clone()))),
+                 Msg::PlayUri(p.uri.clone()), false)
+            }
+        };
+        const SIZE: f32 = 100.0;
+        let radius = if round { SIZE / 2.0 } else { 6.0 };
+        let art: Element<'_, Msg> = match top_image(r, top).and_then(|u| self.images.get(&u)) {
+            Some(h) => image(h.clone())
+                .width(SIZE)
+                .height(SIZE)
+                .content_fit(iced::ContentFit::Cover)
+                .border_radius(radius)
+                .into(),
+            None => container(space()).width(SIZE).height(SIZE).style(move |_| container::Style {
+                background: Some(Color { a: 0.08, ..c.fg }.into()),
+                border: iced::Border { radius: radius.into(), ..Default::default() },
+                ..container::Style::default()
+            }).into(),
+        };
+        let play = button(icon(&ICONS.play, 18.0, c.on_accent))
+            .width(44)
+            .height(44)
+            .padding(0)
+            .style(|t, st| {
+                let mut s = button::primary(t, st);
+                s.border.radius = 22.0.into();
+                s
+            })
+            .on_press(on_play);
+        let body = column![
+            art,
+            space().height(10),
+            text(name.to_string()).size(28).font(Font { weight: iced::font::Weight::Bold, ..Font::DEFAULT }),
+            row![text(kind).size(13).color(c.fg_dim).width(Length::Fill), play].align_y(Alignment::Center),
+        ]
+        .spacing(4);
+        button(body)
+            .width(Length::Fill)
+            .padding(18)
+            .style(move |_, status| button::Style {
+                background: Some(
+                    match status {
+                        button::Status::Hovered | button::Status::Pressed => Color { a: 0.12, ..c.fg },
+                        _ => Color { a: 0.06, ..c.fg },
+                    }
+                    .into(),
+                ),
+                text_color: c.fg,
+                border: iced::Border { radius: 8.0.into(), ..Default::default() },
+                ..button::Style::default()
+            })
+            .on_press(on_open)
+            .into()
     }
 
     fn artist_body<'a>(&'a self, a: &'a Artist) -> Element<'a, Msg> {
@@ -1444,24 +1582,33 @@ impl App {
         if r.tracks.is_empty() && r.albums.is_empty() && r.artists.is_empty() && r.playlists.is_empty() {
             return dim("No results.".into(), c);
         }
-        if !r.tracks.is_empty() {
-            col = col
-                .push(section("Songs", c))
-                .push(self.track_list(&Source::Search(q.to_string()), &r.tracks));
-        }
-        if !r.artists.is_empty() {
-            col = col.push(section("Artists", c));
-            let mut wrap = row![].spacing(6);
-            for a in &r.artists {
-                wrap = wrap.push(
-                    button(text(a.name.clone()).size(14))
-                        .padding([6, 14])
-                        .style(button::secondary)
-                        .on_press(Msg::Navigate(View::Artist(a.id.clone()))),
+        let source = Source::Search(q.to_string());
+        // Top row: top result card beside the first 4 songs, like Spotify.
+        let top = top_result(q, r);
+        if top.is_some() || !r.tracks.is_empty() {
+            let mut top_row = row![].spacing(20);
+            if let Some(top) = top {
+                top_row = top_row.push(
+                    column![section("Top result", c), self.top_card(q, r, top)].width(Length::FillPortion(2)),
                 );
             }
-            col = col.push(scrollable(wrap).direction(scrollable::Direction::Horizontal(
-                scrollable::Scrollbar::new().width(4).scroller_width(4),
+            if !r.tracks.is_empty() {
+                top_row = top_row.push(
+                    column![section("Songs", c), self.track_range(&source, &r.tracks, 0..4, false)]
+                        .width(Length::FillPortion(3)),
+                );
+            }
+            col = col.push(top_row);
+        }
+        if !r.artists.is_empty() {
+            // Round photo cards, like Spotify's (and the Recents row on Home).
+            col = col.push(section("Artists", c));
+            let mut cards = row![].spacing(14);
+            for a in &r.artists {
+                cards = cards.push(self.artist_card(a));
+            }
+            col = col.push(scrollable(cards).direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new().width(4).scroller_width(4).spacing(6),
             )));
         }
         if !r.albums.is_empty() {
@@ -1469,6 +1616,11 @@ impl App {
             for x in &r.albums {
                 col = col.push(album_row(x, true, c));
             }
+        }
+        if r.tracks.len() > 4 {
+            col = col
+                .push(section("More songs", c))
+                .push(self.track_range(&source, &r.tracks, 4..r.tracks.len(), true));
         }
         if !r.playlists.is_empty() {
             col = col.push(section("Playlists", c));
@@ -1481,7 +1633,7 @@ impl App {
                     )
                     .width(Length::Fill)
                     .padding([6, 12])
-                    .style(button::text)
+                    .style(hover_row(*c, false))
                     .on_press(Msg::Navigate(View::Tracks(Source::Playlist(p.id.clone())))),
                 );
             }
@@ -1589,7 +1741,9 @@ impl App {
         ]
         .spacing(8)
         .align_y(Alignment::Center);
-        let right = container(right).width(320).align_right(Length::Fill);
+        // align_right(w) also sets the width, so give it 320 (not Fill) to match the
+        // left side; otherwise the controls end up left of centre.
+        let right = container(right).align_right(320);
 
         container(
             row![left, container(centre).center_x(Length::Fill), right]
@@ -1638,7 +1792,7 @@ fn track_row<'a>(
         button(line)
             .width(Length::Fill)
             .padding([6, 12])
-            .style(if current { button::secondary } else { button::text })
+            .style(hover_row(*c, current))
             .on_press(Msg::PlayTrack(source.clone(), index)),
     )
     .on_right_press(Msg::OpenMenu(source, index))
@@ -1658,9 +1812,29 @@ fn album_row<'a>(a: &'a spotify::AlbumSummary, show_artists: bool, c: &theme::Co
     )
     .width(Length::Fill)
     .padding([6, 12])
-    .style(button::text)
+    .style(hover_row(*c, false))
     .on_press(Msg::Navigate(View::Tracks(Source::Album(a.id.clone()))))
     .into()
+}
+
+/// List rows and cards: no background until hovered, then a soft highlight
+/// (stronger while pressed). `current` keeps a faint highlight, e.g. the
+/// playing song.
+fn hover_row(c: theme::Colors, current: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let alpha = match status {
+            button::Status::Pressed => 0.14,
+            button::Status::Hovered => 0.08,
+            _ if current => 0.06,
+            _ => 0.0,
+        };
+        button::Style {
+            background: (alpha > 0.0).then(|| Color { a: alpha, ..c.fg }.into()),
+            text_color: c.fg,
+            border: iced::Border { radius: 6.0.into(), ..Default::default() },
+            ..button::Style::default()
+        }
+    }
 }
 
 /// Text that acts like a link: no background, brightens on hover.
@@ -1749,6 +1923,59 @@ fn window_size() -> (f32, f32) {
     let h = f32::from_bits(WIN_H.load(Ordering::Relaxed));
     // Before the first resize event, assume the starting size.
     if w > 0.0 { (w, h) } else { (1100.0, 720.0) }
+}
+
+/// Which search result is shown as the top result (index into its list).
+#[derive(Debug, Clone, Copy)]
+enum Top {
+    Artist(usize),
+    Track(usize),
+    Album(usize),
+    Playlist(usize),
+}
+
+/// Spotify's API has no "top result", so pick one. Spotify's search already
+/// copes with typos (its first artist for "dir straits" is Dire Straits), so we
+/// take the first result of each type and choose the one whose name is closest
+/// to what was typed, allowing for typos (Damerau-Levenshtein similarity,
+/// 0..1). Ties go to artists, then songs, albums, playlists. If nothing is
+/// close, the first song wins, as on Spotify.
+fn top_result(q: &str, r: &SearchResults) -> Option<Top> {
+    let q = q.trim().to_lowercase();
+    let candidates = [
+        (r.artists.first().map(|a| a.name.as_str()), Top::Artist(0), 0.03),
+        (r.tracks.first().map(|t| t.name.as_str()), Top::Track(0), 0.02),
+        (r.albums.first().map(|a| a.name.as_str()), Top::Album(0), 0.01),
+        (r.playlists.first().map(|p| p.name.as_str()), Top::Playlist(0), 0.0),
+    ];
+    let best = candidates
+        .iter()
+        .filter_map(|(name, top, bias)| {
+            let name = (*name)?.to_lowercase();
+            let mut score = strsim::normalized_damerau_levenshtein(&q, &name);
+            // A partial query ("dire" for "Dire Straits") is a strong match too.
+            if q.len() >= 3 && name.starts_with(&q) {
+                score = score.max(0.8);
+            }
+            let score = score + bias;
+            Some((score, *top))
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0));
+    match best {
+        Some((score, top)) if score >= 0.6 => Some(top),
+        _ if !r.tracks.is_empty() => Some(Top::Track(0)),
+        _ if !r.artists.is_empty() => Some(Top::Artist(0)),
+        _ => None,
+    }
+}
+
+fn top_image(r: &SearchResults, top: Top) -> Option<String> {
+    match top {
+        Top::Artist(i) => r.artists.get(i)?.image_url.clone(),
+        Top::Track(i) => r.tracks.get(i)?.image_url.clone(),
+        Top::Album(i) => r.albums.get(i)?.image_url.clone(),
+        Top::Playlist(i) => r.playlists.get(i)?.image_url.clone(),
+    }
 }
 
 /// Widget id of the search box (Ctrl+F focuses it).
