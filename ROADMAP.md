@@ -12,10 +12,10 @@
 
 ## Feel like normal Spotify (brainstorm 2026-12-04)
 Navigation
-- Click a song's album/artist (in lists and the player bar) to open its page
-- Album pages and artist pages
-- Back button (wanted); forward maybe
-- Search (songs, albums, artists, playlists) (wanted)
+- [x] Click a song's album/artist (in lists and the player bar) to open its page
+- [x] Album pages and artist pages (artist top tracks + related artists are 403; artist page = your liked songs by them, albums, singles & EPs)
+- [x] Back button (+ Alt+←); forward maybe
+- [x] Search (songs, albums, artists, playlists); Spotify caps it at 10 results per type
 
 Sidebar
 - Idea: collapsible library sidebar. Collapsed = a slim column of playlist covers (like Spotify's),
@@ -33,8 +33,8 @@ Library actions
 - Right-click menu on songs: add to queue, add to playlist, go to album/artist, copy link (wanted)
 
 Nice to have
-- Keyboard shortcuts (space play/pause, arrows seek, Ctrl+F search) (most likely)
-- Cache the library on disk for instant startup, refresh in background (wanted)
+- [x] Keyboard shortcuts: Space play/pause, Ctrl+F search, Alt+← back (arrow-key seeking not done)
+- [x] Cache the library on disk for instant startup (~/.cache/rustify/library.json), refresh in background
 - Devices picker like Spotify's (send to phone/speaker) (maybe). Possible: Web API lists devices and can
   transfer playback (scopes already granted). Catch: when playing elsewhere, Soloist isn't playing, so the
   player bar has to follow the Web API's player state instead of Soloist's events
@@ -56,7 +56,7 @@ Home page (planned 2026-12-04, from an API probe)
   Made For You mixes can't be listed. DJ's playlist info is 404 but Soloist still plays it
 
 DJ
-- DJ button: confirmed working 2026-12-04. Soloist plays DJ from
+- [x] DJ button in the sidebar. Confirmed working 2026-12-04. Soloist plays DJ from
   `play spotify:playlist:37i9dQZF1EYkqdzj48dyYq` (just send that URI)
 
 Caveats

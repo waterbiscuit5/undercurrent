@@ -4,4 +4,4 @@
 so only the shape matters. Replace any file with your own (same name) and rebuild.
 
 - play, pause, prev, next: drawn for Rustify
-- shuffle, repeat, repeat-one: adapted from Lucide (https://lucide.dev), ISC licence
+- back, shuffle, repeat, repeat-one: adapted from Lucide (https://lucide.dev), ISC licence

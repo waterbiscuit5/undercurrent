@@ -59,19 +59,69 @@ fn token_path() -> Result<PathBuf> {
         .join("rustify/token.json"))
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Playlist {
     pub id: String,
     pub name: String,
     pub uri: String,
+    #[serde(default)]
+    pub owner: String,
 }
 
-#[derive(Debug, Clone)]
+/// A link to an album or artist (id + display name).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Ref {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Track {
     pub uri: String,
     pub name: String,
+    /// Artist names joined with ", " (for display).
     pub artists: String,
+    #[serde(default)]
+    pub artist_refs: Vec<Ref>,
+    #[serde(default)]
+    pub album: Option<Ref>,
     pub duration_ms: u64,
+}
+
+/// An album as shown in lists (search results, an artist's discography).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlbumSummary {
+    pub id: String,
+    pub name: String,
+    pub uri: String,
+    pub artists: String,
+    /// "album", "single" or "compilation".
+    pub kind: String,
+    pub year: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Album {
+    pub summary: AlbumSummary,
+    pub artist_refs: Vec<Ref>,
+    pub tracks: Vec<Track>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Artist {
+    pub id: String,
+    pub name: String,
+    pub uri: String,
+    /// Albums, then singles/EPs, newest first within each.
+    pub albums: Vec<AlbumSummary>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SearchResults {
+    pub tracks: Vec<Track>,
+    pub albums: Vec<AlbumSummary>,
+    pub artists: Vec<Ref>,
+    pub playlists: Vec<Playlist>,
 }
 
 struct Token {
@@ -144,13 +194,73 @@ impl Api {
         Ok(items
             .iter()
             .filter_map(|p| {
-                Some(Playlist {
-                    id: p["id"].as_str()?.to_string(),
-                    name: p["name"].as_str().unwrap_or("Untitled").to_string(),
-                    uri: p["uri"].as_str()?.to_string(),
-                })
+                parse_playlist(p)
             })
             .collect())
+    }
+
+    /// An album and all its tracks.
+    pub async fn album(&self, id: &str) -> Result<Album> {
+        let a = self.get(&format!("{API}/albums/{id}")).await?;
+        let summary = parse_album(&a).context("unexpected album data")?;
+        let album_ref = Ref { id: summary.id.clone(), name: summary.name.clone() };
+        // The album's first page of tracks is inline; fetch the rest if there are more.
+        let mut items: Vec<Value> = a["tracks"]["items"].as_array().cloned().unwrap_or_default();
+        if let Some(next) = a["tracks"]["next"].as_str() {
+            items.extend(self.get_all(next.to_string()).await?);
+        }
+        let tracks = items
+            .iter()
+            .filter_map(parse_track)
+            .map(|mut t| {
+                t.album = Some(album_ref.clone());
+                t
+            })
+            .collect();
+        Ok(Album { artist_refs: parse_refs(&a["artists"]), summary, tracks })
+    }
+
+    /// An artist's albums and singles. (Spotify no longer lets apps read an
+    /// artist's top tracks or related artists: both return 403.)
+    pub async fn artist(&self, id: &str) -> Result<Artist> {
+        let a = self.get(&format!("{API}/artists/{id}")).await?;
+        // This endpoint allows at most 10 per page.
+        let items = self
+            .get_all(format!("{API}/artists/{id}/albums?include_groups=album,single&limit=10"))
+            .await?;
+        let mut albums: Vec<AlbumSummary> = items.iter().filter_map(parse_album).collect();
+        albums.sort_by(|x, y| (x.kind != "album").cmp(&(y.kind != "album")).then(y.year.cmp(&x.year)));
+        Ok(Artist {
+            id: id.to_string(),
+            name: a["name"].as_str().unwrap_or("Artist").to_string(),
+            uri: a["uri"].as_str().unwrap_or_default().to_string(),
+            albums,
+        })
+    }
+
+    /// Search songs, albums, artists and playlists (Spotify allows 10 of each).
+    pub async fn search(&self, query: &str) -> Result<SearchResults> {
+        let url = reqwest::Url::parse_with_params(
+            &format!("{API}/search"),
+            &[("q", query), ("type", "track,album,artist,playlist"), ("limit", "10")],
+        )?;
+        let r = self.get(url.as_str()).await?;
+        let items = |k: &str| r[k]["items"].as_array().cloned().unwrap_or_default();
+        Ok(SearchResults {
+            tracks: items("tracks").iter().filter_map(parse_track).collect(),
+            albums: items("albums").iter().filter_map(parse_album).collect(),
+            artists: items("artists")
+                .iter()
+                .filter_map(|a| {
+                    Some(Ref {
+                        id: a["id"].as_str()?.to_string(),
+                        name: a["name"].as_str()?.to_string(),
+                    })
+                })
+                .collect(),
+            // Spotify returns null entries here sometimes; parse_playlist skips them.
+            playlists: items("playlists").iter().filter_map(parse_playlist).collect(),
+        })
     }
 
     pub async fn liked_tracks(&self) -> Result<Vec<Track>> {
@@ -216,19 +326,56 @@ fn parse_track(t: &Value) -> Option<Track> {
     if t["type"].as_str() != Some("track") {
         return None;
     }
+    let artist_refs = parse_refs(&t["artists"]);
     Some(Track {
         uri: t["uri"].as_str()?.to_string(),
         name: t["name"].as_str().unwrap_or("?").to_string(),
-        artists: t["artists"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x["name"].as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-            .unwrap_or_default(),
+        artists: join_names(&artist_refs),
+        artist_refs,
+        album: t["album"]["id"].as_str().map(|id| Ref {
+            id: id.to_string(),
+            name: t["album"]["name"].as_str().unwrap_or_default().to_string(),
+        }),
         duration_ms: t["duration_ms"].as_u64().unwrap_or(0),
+    })
+}
+
+fn parse_refs(v: &Value) -> Vec<Ref> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| {
+                    Some(Ref {
+                        id: x["id"].as_str()?.to_string(),
+                        name: x["name"].as_str().unwrap_or("?").to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn join_names(refs: &[Ref]) -> String {
+    refs.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(", ")
+}
+
+fn parse_album(a: &Value) -> Option<AlbumSummary> {
+    Some(AlbumSummary {
+        id: a["id"].as_str()?.to_string(),
+        name: a["name"].as_str().unwrap_or("Untitled").to_string(),
+        uri: a["uri"].as_str()?.to_string(),
+        artists: join_names(&parse_refs(&a["artists"])),
+        kind: a["album_type"].as_str().unwrap_or("album").to_string(),
+        year: a["release_date"].as_str().unwrap_or_default().chars().take(4).collect(),
+    })
+}
+
+fn parse_playlist(p: &Value) -> Option<Playlist> {
+    Some(Playlist {
+        id: p["id"].as_str()?.to_string(),
+        name: p["name"].as_str().unwrap_or("Untitled").to_string(),
+        uri: p["uri"].as_str()?.to_string(),
+        owner: p["owner"]["display_name"].as_str().unwrap_or_default().to_string(),
     })
 }
 

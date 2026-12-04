@@ -4,13 +4,14 @@
 //! systemd user service). Rustify reads your library through the Web API,
 //! keeps a live connection to Soloist for the player bar, and tells it what to play.
 
+mod cache;
 mod mpris;
 mod soloist;
 mod spotify;
 mod theme;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::LazyLock,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -18,11 +19,15 @@ use std::{
 use iced::{
     Alignment, Element, Font, Length, Subscription, Task,
     Color,
-    widget::{button, column, container, image, row, rule, scrollable, slider, space, svg, text},
+    keyboard,
+    widget::{
+        Id, button, column, container, image, row, rule, scrollable, slider, space, svg, text,
+        text_input,
+    },
 };
 use serde_json::Value;
 use soloist::Remote;
-use spotify::{Api, PlayRequest, Playlist, Track};
+use spotify::{Album, Api, Artist, PlayRequest, Playlist, Ref, SearchResults, Track};
 
 fn main() -> iced::Result {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("rustify=info"))
@@ -44,19 +49,42 @@ fn main() -> iced::Result {
         .run()
 }
 
-/// What's selected in the sidebar.
+/// A list of tracks Rustify can show and play from.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Source {
     Liked,
     Playlist(String), // playlist id
+    Album(String),    // album id
+    /// Song results for a search query.
+    Search(String),
+    /// Your liked songs by one artist (shown on their page).
+    ArtistLiked(String),
 }
+
+/// A page in the main area. Navigation keeps a history of these for Back.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum View {
+    Tracks(Source),
+    Artist(String), // artist id
+    Search(String), // query
+}
+
+/// DJ: not listed by the Web API, but Soloist plays it from this URI.
+const DJ_URI: &str = "spotify:playlist:37i9dQZF1EYkqdzj48dyYq";
 
 #[derive(Debug, Clone)]
 enum Msg {
     SignedIn(Result<Api, String>),
     PlaylistsLoaded(Result<Vec<Playlist>, String>),
-    Select(Source),
+    Navigate(View),
+    Back,
     TracksLoaded(Source, Result<Vec<Track>, String>),
+    AlbumLoaded(String, Result<Album, String>),
+    ArtistLoaded(String, Result<Artist, String>),
+    SearchLoaded(String, Result<SearchResults, String>),
+    SearchInput(String),
+    SearchSubmit,
+    Key(keyboard::Event),
     /// Clicked a track: play it and carry on through its list.
     PlayTrack(Source, usize),
     /// Web API couldn't start it in context; fall back to just this track.
@@ -86,7 +114,10 @@ struct NowPlaying {
     title: String,
     artists: String,
     artist_list: Vec<String>,
+    /// Artist/album links for the player bar (ids parsed from Soloist's URIs).
+    artist_refs: Vec<Ref>,
     album: String,
+    album_id: Option<String>,
     duration_ms: u64,
     cover_url: Option<String>,
     playing: bool,
@@ -122,6 +153,27 @@ impl NowPlaying {
                     })
                     .unwrap_or_default();
                 self.artists = self.artist_list.join(", ");
+                let id_of = |uri: &str, kind: &str| {
+                    uri.strip_prefix(&format!("spotify:{kind}:")).map(str::to_string)
+                };
+                self.artist_refs = deco["creators"]
+                    .as_array()
+                    .map(|c| {
+                        c.iter()
+                            .filter_map(|a| {
+                                Some(Ref {
+                                    id: id_of(a["entity"]["uri"].as_str()?, "artist")?,
+                                    name: a["entity"]["decorations"]["identity"]["name"]
+                                        .as_str()?
+                                        .to_string(),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.album_id = deco["parent"]["entity"]["uri"]
+                    .as_str()
+                    .and_then(|u| id_of(u, "album"));
                 self.album = deco["parent"]["entity"]["decorations"]["identity"]["name"]
                     .as_str()
                     .unwrap_or_default()
@@ -194,10 +246,20 @@ struct App {
     /// What we last told MPRIS, so we only send real changes.
     mpris_sent: mpris::State,
     playlists: Vec<Playlist>,
-    selected: Option<Source>,
+    /// Your playlists plus any seen in search results, by id (for page titles and playing).
+    known_playlists: HashMap<String, Playlist>,
+    /// Pages visited; the last one is showing. Back pops it.
+    history: Vec<View>,
+    /// Pages being fetched right now.
+    pending: HashSet<View>,
     /// Track lists already fetched, so switching back is instant.
     tracks: HashMap<Source, Vec<Track>>,
-    loading: bool,
+    /// Lists refreshed from Spotify this session (others may be from the disk cache).
+    fresh: HashSet<Source>,
+    albums: HashMap<String, Album>,
+    artists: HashMap<String, Artist>,
+    searches: HashMap<String, SearchResults>,
+    search_input: String,
     now: NowPlaying,
     cover: Option<(String, image::Handle)>,
     /// Slider positions while being dragged (sent to Soloist on release).
@@ -222,7 +284,7 @@ impl App {
                 );
             }
         };
-        let app = Self {
+        let mut app = Self {
             ws_url: cfg
                 .soloist_ws
                 .unwrap_or_else(|| soloist::DEFAULT_WS.to_string()),
@@ -230,8 +292,19 @@ impl App {
             status: "Signing in…".into(),
             colors: theme::load().unwrap_or_default(),
             theme_modified: theme::modified(),
+            history: vec![View::Tracks(Source::Liked)],
             ..Self::default()
         };
+        // Show the last known library straight away; it refreshes after sign-in.
+        if let Some(lib) = cache::load() {
+            app.set_playlists(lib.playlists);
+            if let Some(liked) = lib.liked {
+                app.tracks.insert(Source::Liked, liked);
+            }
+            for (id, t) in lib.playlist_tracks {
+                app.tracks.insert(Source::Playlist(id), t);
+            }
+        }
         let sign_in = Task::perform(Api::sign_in(cfg.client_id), |r| {
             Msg::SignedIn(r.map_err(|e| format!("{e:#}")))
         });
@@ -243,6 +316,8 @@ impl App {
             soloist::subscription(self.ws_url.clone()).map(Msg::Soloist),
             mpris::subscription().map(Msg::Mpris),
             iced::time::every(Duration::from_secs(3)).map(|_| Msg::CheckTheme),
+            // Only keys not used by a widget (so typing in search doesn't pause).
+            keyboard::listen().map(Msg::Key),
         ];
         if self.now.playing {
             // Redraw a few times a second so the progress bar moves.
@@ -329,26 +404,88 @@ impl App {
                     async move { api.playlists().await.map_err(|e| format!("{e:#}")) },
                     Msg::PlaylistsLoaded,
                 );
-                return Task::batch([playlists, self.select(Source::Liked)]);
+                // Refresh Liked Songs too (used for "your liked songs" on artist pages).
+                let mut tasks = vec![playlists, self.ensure_loaded(&View::Tracks(Source::Liked))];
+                tasks.push(self.ensure_loaded(&self.current().clone()));
+                return Task::batch(tasks);
             }
             Msg::SignedIn(Err(e)) => self.status = format!("Sign-in failed: {e}"),
             Msg::PlaylistsLoaded(Ok(p)) => {
-                self.playlists = p;
+                self.set_playlists(p);
                 self.status.clear();
+                self.save_cache();
             }
             Msg::PlaylistsLoaded(Err(e)) => self.status = format!("Couldn't load playlists: {e}"),
-            Msg::Select(source) => return self.select(source),
-            Msg::TracksLoaded(source, result) => {
-                if self.selected.as_ref() == Some(&source) {
-                    self.loading = false;
+            Msg::Navigate(view) => return self.navigate(view),
+            Msg::Back => {
+                if self.history.len() > 1 {
+                    self.history.pop();
                 }
+            }
+            Msg::TracksLoaded(source, result) => {
+                self.pending.remove(&View::Tracks(source.clone()));
                 match result {
                     Ok(t) => {
-                        self.tracks.insert(source, t);
+                        self.fresh.insert(source.clone());
+                        self.tracks.insert(source.clone(), t);
+                        if matches!(source, Source::Liked | Source::Playlist(_)) {
+                            self.save_cache();
+                        }
                     }
                     Err(e) => self.status = format!("Couldn't load tracks: {e}"),
                 }
             }
+            Msg::AlbumLoaded(id, result) => {
+                self.pending.remove(&View::Tracks(Source::Album(id.clone())));
+                match result {
+                    Ok(album) => {
+                        self.tracks.insert(Source::Album(id.clone()), album.tracks.clone());
+                        self.albums.insert(id, album);
+                    }
+                    Err(e) => self.status = format!("Couldn't load album: {e}"),
+                }
+            }
+            Msg::ArtistLoaded(id, result) => {
+                self.pending.remove(&View::Artist(id.clone()));
+                match result {
+                    Ok(artist) => {
+                        let liked_by: Vec<Track> = self
+                            .tracks
+                            .get(&Source::Liked)
+                            .map(|t| {
+                                t.iter()
+                                    .filter(|t| t.artist_refs.iter().any(|a| a.id == id))
+                                    .cloned()
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        self.tracks.insert(Source::ArtistLiked(id.clone()), liked_by);
+                        self.artists.insert(id, artist);
+                    }
+                    Err(e) => self.status = format!("Couldn't load artist: {e}"),
+                }
+            }
+            Msg::SearchLoaded(q, result) => {
+                self.pending.remove(&View::Search(q.clone()));
+                match result {
+                    Ok(r) => {
+                        for p in &r.playlists {
+                            self.known_playlists.entry(p.id.clone()).or_insert_with(|| p.clone());
+                        }
+                        self.tracks.insert(Source::Search(q.clone()), r.tracks.clone());
+                        self.searches.insert(q, r);
+                    }
+                    Err(e) => self.status = format!("Search failed: {e}"),
+                }
+            }
+            Msg::SearchInput(s) => self.search_input = s,
+            Msg::SearchSubmit => {
+                let q = self.search_input.trim().to_string();
+                if !q.is_empty() {
+                    return self.navigate(View::Search(q));
+                }
+            }
+            Msg::Key(ev) => return self.on_key(ev),
             Msg::PlayTrack(source, index) => return self.play_track(source, index),
             Msg::PlayTrackFailed(uri, e) => {
                 log::warn!("Web API play failed: {e}");
@@ -481,30 +618,108 @@ impl App {
         Task::none()
     }
 
-    /// Show a source, fetching its tracks unless we already have them.
-    fn select(&mut self, source: Source) -> Task<Msg> {
-        self.selected = Some(source.clone());
-        if self.tracks.contains_key(&source) {
-            self.loading = false;
+    fn current(&self) -> &View {
+        self.history.last().expect("history is never empty")
+    }
+
+    /// Open a page (unless it's already showing) and fetch what it needs.
+    fn navigate(&mut self, view: View) -> Task<Msg> {
+        if self.current() != &view {
+            self.history.push(view.clone());
+        }
+        self.ensure_loaded(&view)
+    }
+
+    /// Fetch a page's data if we don't have it. Liked Songs and playlists are
+    /// refreshed once per session even when the disk cache already has them.
+    fn ensure_loaded(&mut self, view: &View) -> Task<Msg> {
+        let Some(api) = self.api.clone() else {
+            return Task::none(); // signed in yet? SignedIn calls this again.
+        };
+        let have = match view {
+            View::Tracks(s @ (Source::Liked | Source::Playlist(_))) => self.fresh.contains(s),
+            View::Tracks(Source::Album(id)) => self.albums.contains_key(id),
+            View::Tracks(_) => true, // Search / ArtistLiked lists come with their pages.
+            View::Artist(id) => self.artists.contains_key(id),
+            View::Search(q) => self.searches.contains_key(q),
+        };
+        if have || !self.pending.insert(view.clone()) {
             return Task::none();
         }
-        let Some(api) = self.api.clone() else {
+        let err = |e: anyhow::Error| format!("{e:#}");
+        match view.clone() {
+            View::Tracks(Source::Album(id)) => Task::perform(
+                {
+                    let id = id.clone();
+                    async move { api.album(&id).await.map_err(err) }
+                },
+                move |r| Msg::AlbumLoaded(id.clone(), r),
+            ),
+            View::Tracks(source) => Task::perform(
+                {
+                    let source = source.clone();
+                    async move {
+                        match &source {
+                            Source::Playlist(id) => api.playlist_tracks(id).await,
+                            _ => api.liked_tracks().await,
+                        }
+                        .map_err(err)
+                    }
+                },
+                move |r| Msg::TracksLoaded(source.clone(), r),
+            ),
+            View::Artist(id) => Task::perform(
+                {
+                    let id = id.clone();
+                    async move { api.artist(&id).await.map_err(err) }
+                },
+                move |r| Msg::ArtistLoaded(id.clone(), r),
+            ),
+            View::Search(q) => Task::perform(
+                {
+                    let q = q.clone();
+                    async move { api.search(&q).await.map_err(err) }
+                },
+                move |r| Msg::SearchLoaded(q.clone(), r),
+            ),
+        }
+    }
+
+    fn set_playlists(&mut self, playlists: Vec<Playlist>) {
+        for p in &playlists {
+            self.known_playlists.insert(p.id.clone(), p.clone());
+        }
+        self.playlists = playlists;
+    }
+
+    fn save_cache(&self) {
+        let mut lib = cache::Library {
+            playlists: self.playlists.clone(),
+            liked: self.tracks.get(&Source::Liked).cloned(),
+            ..Default::default()
+        };
+        for (source, tracks) in &self.tracks {
+            if let Source::Playlist(id) = source {
+                lib.playlist_tracks.insert(id.clone(), tracks.clone());
+            }
+        }
+        cache::save(&mut lib);
+    }
+
+    fn on_key(&mut self, ev: keyboard::Event) -> Task<Msg> {
+        use keyboard::{Key, key::Named};
+        let keyboard::Event::KeyPressed { key, modifiers, .. } = ev else {
             return Task::none();
         };
-        self.loading = true;
-        Task::perform(
-            {
-                let source = source.clone();
-                async move {
-                    match &source {
-                        Source::Liked => api.liked_tracks().await,
-                        Source::Playlist(id) => api.playlist_tracks(id).await,
-                    }
-                    .map_err(|e| format!("{e:#}"))
-                }
-            },
-            move |r| Msg::TracksLoaded(source.clone(), r),
-        )
+        match key.as_ref() {
+            Key::Named(Named::Space) => return self.handle(Msg::TogglePlay),
+            Key::Character("f") if modifiers.command() => {
+                return iced::widget::operation::focus(Id::new(SEARCH_ID));
+            }
+            Key::Named(Named::ArrowLeft) if modifiers.alt() => return self.handle(Msg::Back),
+            _ => {}
+        }
+        Task::none()
     }
 
     /// Play a clicked track and keep going through its playlist (or Liked Songs).
@@ -517,15 +732,22 @@ impl App {
         };
         let track_uri = track.uri.clone();
         let req = match &source {
-            Source::Playlist(id) => match self.playlists.iter().find(|p| &p.id == id) {
+            Source::Playlist(id) => match self.known_playlists.get(id) {
                 Some(p) => PlayRequest::Context {
                     context_uri: p.uri.clone(),
                     start_uri: track_uri.clone(),
                 },
                 None => PlayRequest::Tracks(vec![track_uri.clone()]),
             },
-            // Liked Songs has no context URI; hand over the next 100 tracks.
-            Source::Liked => {
+            Source::Album(id) => match self.albums.get(id) {
+                Some(a) => PlayRequest::Context {
+                    context_uri: a.summary.uri.clone(),
+                    start_uri: track_uri.clone(),
+                },
+                None => PlayRequest::Tracks(vec![track_uri.clone()]),
+            },
+            // No context URI for these; hand over the list from here (up to 100).
+            Source::Liked | Source::Search(_) | Source::ArtistLiked(_) => {
                 PlayRequest::Tracks(tracks.iter().skip(index).take(100).map(|t| t.uri.clone()).collect())
             }
         };
@@ -542,7 +764,7 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Msg> {
-        let body = row![self.sidebar(), rule::vertical(1), self.track_list()].height(Length::Fill);
+        let body = row![self.sidebar(), rule::vertical(1), self.page()].height(Length::Fill);
         let mut layout = column![body];
         if !self.status.is_empty() {
             layout = layout.push(container(text(&self.status).size(12)).padding([4, 12]));
@@ -555,17 +777,33 @@ impl App {
     }
 
     fn sidebar(&self) -> Element<'_, Msg> {
+        let current = self.current();
         let item = |label: &str, source: Source| {
-            let selected = self.selected.as_ref() == Some(&source);
+            let selected = *current == View::Tracks(source.clone());
             button(text(label.to_string()).size(14))
                 .width(Length::Fill)
                 .padding([6, 12])
                 .style(if selected { button::primary } else { button::text })
-                .on_press(Msg::Select(source))
+                .on_press(Msg::Navigate(View::Tracks(source)))
         };
 
+        let search = text_input("Search  (Ctrl+F)", &self.search_input)
+            .id(Id::new(SEARCH_ID))
+            .on_input(Msg::SearchInput)
+            .on_submit(Msg::SearchSubmit)
+            .padding([8, 12])
+            .size(14);
+        let dj = button(text("✦  DJ").size(14))
+            .width(Length::Fill)
+            .padding([6, 12])
+            .style(button::text)
+            .on_press(Msg::PlayUri(DJ_URI.into()));
+
         let mut list = column![
+            search,
+            space().height(8),
             text("Library").size(12).color(self.colors.fg_dim),
+            dj,
             item("♥  Liked Songs", Source::Liked),
             space().height(8),
             text("Playlists").size(12).color(self.colors.fg_dim),
@@ -583,55 +821,186 @@ impl App {
             .into()
     }
 
-    fn track_list(&self) -> Element<'_, Msg> {
-        let Some(source) = &self.selected else {
-            return container(text("")).width(Length::Fill).into();
+    /// The main area: whatever page is on top of the history.
+    fn page(&self) -> Element<'_, Msg> {
+        let c = &self.colors;
+        let view = self.current();
+        let bold = Font {
+            weight: iced::font::Weight::Bold,
+            ..Font::DEFAULT
+        };
+        let back = button(icon(&ICONS.back, 18.0, if self.history.len() > 1 { c.fg } else { c.fg_dim }))
+            .width(34)
+            .height(34)
+            .padding(0)
+            .style(button::text)
+            .on_press_maybe((self.history.len() > 1).then_some(Msg::Back));
+        let play_btn = |uri: String| {
+            button(text("▶  Play").size(14))
+                .padding([6, 16])
+                .style(button::primary)
+                .on_press(Msg::PlayUri(uri))
         };
 
-        let (title, context_uri) = match source {
-            Source::Liked => ("Liked Songs".to_string(), None),
-            Source::Playlist(id) => {
-                let p = self.playlists.iter().find(|p| &p.id == id);
+        // Title row: back, title, optional Play; subtitle below.
+        let (title, subtitle, play): (String, Element<'_, Msg>, Option<String>) = match view {
+            View::Tracks(Source::Liked) => (
+                "Liked Songs".into(),
+                dim(self.count_label(&Source::Liked), c),
+                None,
+            ),
+            View::Tracks(Source::Playlist(id)) => {
+                let p = self.known_playlists.get(id);
+                let owner = p.map(|p| p.owner.clone()).unwrap_or_default();
+                let mut sub = self.count_label(&Source::Playlist(id.clone()));
+                if !owner.is_empty() {
+                    sub = format!("Playlist · {owner} · {sub}");
+                }
                 (
                     p.map_or("Playlist".into(), |p| p.name.clone()),
+                    dim(sub, c),
                     p.map(|p| p.uri.clone()),
                 )
             }
-        };
-
-        let mut header = row![text(title).size(26).font(Font {
-            weight: iced::font::Weight::Bold,
-            ..Font::DEFAULT
-        })]
-        .spacing(16)
-        .align_y(Alignment::Center);
-        if let Some(uri) = context_uri {
-            header = header.push(
-                button(text("▶  Play").size(14))
-                    .padding([6, 16])
-                    .style(button::primary)
-                    .on_press(Msg::PlayUri(uri)),
-            );
-        }
-
-        let content: Element<'_, Msg> = if self.loading {
-            text("Loading…").into()
-        } else if let Some(tracks) = self.tracks.get(source) {
-            let mut list = column![].spacing(1);
-            for (i, t) in tracks.iter().enumerate() {
-                let current = t.uri == self.now.uri;
-                list = list.push(track_row(i, t, current, source.clone(), &self.colors));
+            View::Tracks(Source::Album(id)) => match self.albums.get(id) {
+                Some(a) => {
+                    let kind = capitalise(&a.summary.kind);
+                    let sub = row![dim(format!("{kind} · "), c)]
+                        .push(artist_links(&a.artist_refs, c, 13.0))
+                        .push(dim(format!(" · {} · {} songs", a.summary.year, a.tracks.len()), c))
+                        .align_y(Alignment::Center);
+                    (a.summary.name.clone(), sub.into(), Some(a.summary.uri.clone()))
+                }
+                None => ("Album".into(), dim(String::new(), c), None),
+            },
+            View::Tracks(Source::Search(q)) | View::Search(q) => {
+                (format!("Results for \u{201c}{q}\u{201d}"), dim(String::new(), c), None)
             }
-            scrollable(list).height(Length::Fill).into()
-        } else {
-            text("").into()
+            View::Tracks(Source::ArtistLiked(_)) => ("Liked songs".into(), dim(String::new(), c), None),
+            View::Artist(id) => match self.artists.get(id) {
+                Some(a) => (a.name.clone(), dim("Artist".into(), c), Some(a.uri.clone())),
+                None => ("Artist".into(), dim(String::new(), c), None),
+            },
+        };
+        let mut title_row = row![back, text(title).size(26).font(bold)]
+            .spacing(10)
+            .align_y(Alignment::Center);
+        if let Some(uri) = play {
+            title_row = title_row.push(space().width(6)).push(play_btn(uri));
+        }
+        let header = column![title_row, container(subtitle).padding([0, 44])].spacing(2);
+
+        let loading = self.pending.contains(view);
+        let body: Element<'_, Msg> = match view {
+            View::Tracks(source) => match self.tracks.get(source) {
+                Some(tracks) => scrollable(self.track_list(source, tracks)).height(Length::Fill).into(),
+                None if loading => dim("Loading…".into(), c),
+                None => dim(String::new(), c),
+            },
+            View::Artist(id) => match self.artists.get(id) {
+                Some(a) => scrollable(self.artist_body(a)).height(Length::Fill).into(),
+                None => dim(if loading { "Loading…".into() } else { String::new() }, c),
+            },
+            View::Search(q) => match self.searches.get(q) {
+                Some(r) => scrollable(self.search_body(q, r)).height(Length::Fill).into(),
+                None => dim(if loading { "Searching…".into() } else { String::new() }, c),
+            },
         };
 
-        column![header, content]
-            .spacing(16)
-            .padding(20)
-            .width(Length::Fill)
-            .into()
+        column![header, body].spacing(16).padding(20).width(Length::Fill).into()
+    }
+
+    fn count_label(&self, source: &Source) -> String {
+        match self.tracks.get(source) {
+            Some(t) if t.len() == 1 => "1 song".into(),
+            Some(t) => format!("{} songs", t.len()),
+            None => String::new(),
+        }
+    }
+
+    fn track_list<'a>(&'a self, source: &Source, tracks: &'a [Track]) -> Element<'a, Msg> {
+        // On an album page every song has the same album, so skip that column.
+        let show_album = !matches!(source, Source::Album(_));
+        let mut list = column![].spacing(1);
+        for (i, t) in tracks.iter().enumerate() {
+            let current = t.uri == self.now.uri;
+            list = list.push(track_row(i, t, current, source.clone(), show_album, &self.colors));
+        }
+        list.into()
+    }
+
+    fn artist_body<'a>(&'a self, a: &'a Artist) -> Element<'a, Msg> {
+        let c = &self.colors;
+        let mut col = column![].spacing(10);
+        let liked = Source::ArtistLiked(a.id.clone());
+        if let Some(t) = self.tracks.get(&liked).filter(|t| !t.is_empty()) {
+            col = col.push(section("Your liked songs", c)).push(self.track_list(&liked, t));
+        }
+        let (albums, singles): (Vec<_>, Vec<_>) = a.albums.iter().partition(|x| x.kind == "album");
+        if !albums.is_empty() {
+            col = col.push(section("Albums", c));
+            for x in albums {
+                col = col.push(album_row(x, false, c));
+            }
+        }
+        if !singles.is_empty() {
+            col = col.push(section("Singles & EPs", c));
+            for x in singles {
+                col = col.push(album_row(x, false, c));
+            }
+        }
+        col.into()
+    }
+
+    fn search_body<'a>(&'a self, q: &str, r: &'a SearchResults) -> Element<'a, Msg> {
+        let c = &self.colors;
+        let mut col = column![].spacing(10);
+        if r.tracks.is_empty() && r.albums.is_empty() && r.artists.is_empty() && r.playlists.is_empty() {
+            return dim("No results.".into(), c);
+        }
+        if !r.tracks.is_empty() {
+            col = col
+                .push(section("Songs", c))
+                .push(self.track_list(&Source::Search(q.to_string()), &r.tracks));
+        }
+        if !r.artists.is_empty() {
+            col = col.push(section("Artists", c));
+            let mut wrap = row![].spacing(6);
+            for a in &r.artists {
+                wrap = wrap.push(
+                    button(text(a.name.clone()).size(14))
+                        .padding([6, 14])
+                        .style(button::secondary)
+                        .on_press(Msg::Navigate(View::Artist(a.id.clone()))),
+                );
+            }
+            col = col.push(scrollable(wrap).direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new().width(4).scroller_width(4),
+            )));
+        }
+        if !r.albums.is_empty() {
+            col = col.push(section("Albums", c));
+            for x in &r.albums {
+                col = col.push(album_row(x, true, c));
+            }
+        }
+        if !r.playlists.is_empty() {
+            col = col.push(section("Playlists", c));
+            for p in &r.playlists {
+                let sub = if p.owner.is_empty() { String::new() } else { format!("by {}", p.owner) };
+                col = col.push(
+                    button(
+                        row![text(p.name.clone()).size(14).width(Length::Fill), dim_sized(sub, c, 12.0)]
+                            .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding([6, 12])
+                    .style(button::text)
+                    .on_press(Msg::Navigate(View::Tracks(Source::Playlist(p.id.clone())))),
+                );
+            }
+        }
+        col.into()
     }
 
     fn player_bar(&self) -> Element<'_, Msg> {
@@ -646,10 +1015,19 @@ impl App {
             }
             _ => container(text("")).width(COVER).height(COVER).into(),
         };
-        let info = column![
-            text(if has_track { now.title.as_str() } else { "Nothing playing" }).size(14),
-            text(&now.artists).size(12).color(self.colors.fg_dim),
-        ]
+        // Title opens the album; each artist name opens that artist.
+        let title: Element<'_, Msg> = match (&now.album_id, has_track) {
+            (Some(id), true) => link(&now.title, 14.0, self.colors.fg, &self.colors)
+                .on_press(Msg::Navigate(View::Tracks(Source::Album(id.clone()))))
+                .into(),
+            _ => text(if has_track { now.title.as_str() } else { "Nothing playing" }).size(14).into(),
+        };
+        let artists: Element<'_, Msg> = if now.artist_refs.is_empty() {
+            text(&now.artists).size(12).color(self.colors.fg_dim).into()
+        } else {
+            artist_links(&now.artist_refs, &self.colors, 12.0)
+        };
+        let info = column![title, artists]
         .spacing(2)
         .width(Length::Fill);
         let left = row![cover, info].spacing(14).align_y(Alignment::Center).width(320);
@@ -742,20 +1120,33 @@ fn track_row<'a>(
     t: &'a Track,
     current: bool,
     source: Source,
+    show_album: bool,
     c: &theme::Colors,
 ) -> Element<'a, Msg> {
-    let line = row![
+    let name_color = if current { c.accent } else { c.fg };
+    let artists: Element<'a, Msg> = if t.artist_refs.is_empty() {
+        text(&t.artists).size(12).color(c.fg_dim).into()
+    } else {
+        artist_links(&t.artist_refs, c, 12.0)
+    };
+    let mut line = row![
         text((index + 1).to_string()).size(13).width(36).color(c.fg_dim),
-        column![
-            text(&t.name).size(14).color(if current { c.accent } else { c.fg }),
-            text(&t.artists).size(12).color(c.fg_dim),
-        ]
-        .width(Length::Fill),
-        text(fmt_time(t.duration_ms)).size(13).color(c.fg_dim),
+        column![text(&t.name).size(14).color(name_color), artists].width(Length::FillPortion(3)),
     ]
     .spacing(12)
     .align_y(Alignment::Center);
+    if show_album {
+        let album: Element<'a, Msg> = match &t.album {
+            Some(a) => link(&a.name, 13.0, c.fg_dim, c)
+                .on_press(Msg::Navigate(View::Tracks(Source::Album(a.id.clone()))))
+                .into(),
+            None => text("").into(),
+        };
+        line = line.push(container(album).width(Length::FillPortion(2)));
+    }
+    line = line.push(text(fmt_time(t.duration_ms)).size(13).color(c.fg_dim));
 
+    // Clicking the row plays; the artist/album links inside take their own clicks.
     button(line)
         .width(Length::Fill)
         .padding([6, 12])
@@ -763,6 +1154,76 @@ fn track_row<'a>(
         .on_press(Msg::PlayTrack(source, index))
         .into()
 }
+
+/// One album in a list: name (+ artists) and year; click to open it.
+fn album_row<'a>(a: &'a spotify::AlbumSummary, show_artists: bool, c: &theme::Colors) -> Element<'a, Msg> {
+    let mut left = column![text(&a.name).size(14)];
+    if show_artists {
+        left = left.push(text(&a.artists).size(12).color(c.fg_dim));
+    }
+    button(
+        row![left.width(Length::Fill), text(&a.year).size(13).color(c.fg_dim)]
+            .spacing(12)
+            .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([6, 12])
+    .style(button::text)
+    .on_press(Msg::Navigate(View::Tracks(Source::Album(a.id.clone()))))
+    .into()
+}
+
+/// Text that acts like a link: no background, brightens on hover.
+fn link<'a>(label: &str, size: f32, color: Color, c: &theme::Colors) -> button::Button<'a, Msg> {
+    let hover = c.fg;
+    button(text(label.to_string()).size(size))
+        .padding(0)
+        .style(move |_, status| button::Style {
+            text_color: match status {
+                button::Status::Hovered | button::Status::Pressed => hover,
+                _ => color,
+            },
+            background: None,
+            ..button::Style::default()
+        })
+}
+
+/// "Artist A, Artist B", each name opening that artist's page.
+fn artist_links<'a>(refs: &[Ref], c: &theme::Colors, size: f32) -> Element<'a, Msg> {
+    let mut r = row![].align_y(Alignment::Center);
+    for (i, a) in refs.iter().enumerate() {
+        if i > 0 {
+            r = r.push(text(", ").size(size).color(c.fg_dim));
+        }
+        r = r.push(link(&a.name, size, c.fg_dim, c).on_press(Msg::Navigate(View::Artist(a.id.clone()))));
+    }
+    r.into()
+}
+
+fn section<'a>(title: &'a str, c: &theme::Colors) -> Element<'a, Msg> {
+    container(text(title).size(18).color(c.fg).font(Font {
+        weight: iced::font::Weight::Bold,
+        ..Font::DEFAULT
+    }))
+    .padding([8, 0])
+    .into()
+}
+
+fn dim<'a>(s: String, c: &theme::Colors) -> Element<'a, Msg> {
+    dim_sized(s, c, 13.0)
+}
+
+fn dim_sized<'a>(s: String, c: &theme::Colors, size: f32) -> Element<'a, Msg> {
+    text(s).size(size).color(c.fg_dim).into()
+}
+
+fn capitalise(s: &str) -> String {
+    let mut ch = s.chars();
+    ch.next().map(|f| f.to_uppercase().chain(ch).collect()).unwrap_or_default()
+}
+
+/// Widget id of the search box (Ctrl+F focuses it).
+const SEARCH_ID: &str = "search";
 
 async fn fetch_image(url: String) -> Result<image::Handle, String> {
     let bytes = reqwest::get(&url)
@@ -780,6 +1241,7 @@ const COVER: f32 = 56.0;
 
 /// Control icons, embedded at build time (see assets/icons/README.md to swap them).
 struct Icons {
+    back: svg::Handle,
     play: svg::Handle,
     pause: svg::Handle,
     prev: svg::Handle,
@@ -792,6 +1254,7 @@ struct Icons {
 static ICONS: LazyLock<Icons> = LazyLock::new(|| {
     let h = |bytes: &'static [u8]| svg::Handle::from_memory(bytes);
     Icons {
+        back: h(include_bytes!("../assets/icons/back.svg")),
         play: h(include_bytes!("../assets/icons/play.svg")),
         pause: h(include_bytes!("../assets/icons/pause.svg")),
         prev: h(include_bytes!("../assets/icons/prev.svg")),
