@@ -89,7 +89,18 @@ pub struct Track {
     pub artist_refs: Vec<Ref>,
     #[serde(default)]
     pub album: Option<Ref>,
+    /// Album cover (~300 px), when the API includes it.
+    #[serde(default)]
+    pub image_url: Option<String>,
     pub duration_ms: u64,
+}
+
+/// An artist in search results.
+#[derive(Debug, Clone)]
+pub struct ArtistSummary {
+    pub id: String,
+    pub name: String,
+    pub image_url: Option<String>,
 }
 
 /// An album as shown in lists (search results, an artist's discography).
@@ -157,7 +168,7 @@ pub struct Artist {
 pub struct SearchResults {
     pub tracks: Vec<Track>,
     pub albums: Vec<AlbumSummary>,
-    pub artists: Vec<Ref>,
+    pub artists: Vec<ArtistSummary>,
     pub playlists: Vec<Playlist>,
 }
 
@@ -405,9 +416,10 @@ impl Api {
             artists: items("artists")
                 .iter()
                 .filter_map(|a| {
-                    Some(Ref {
+                    Some(ArtistSummary {
                         id: a["id"].as_str()?.to_string(),
                         name: a["name"].as_str()?.to_string(),
+                        image_url: pick_image(&a["images"], 150),
                     })
                 })
                 .collect(),
@@ -489,6 +501,7 @@ fn parse_track(t: &Value) -> Option<Track> {
             id: id.to_string(),
             name: t["album"]["name"].as_str().unwrap_or_default().to_string(),
         }),
+        image_url: pick_image(&t["album"]["images"], 150),
         duration_ms: t["duration_ms"].as_u64().unwrap_or(0),
     })
 }
