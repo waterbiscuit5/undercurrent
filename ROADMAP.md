@@ -6,7 +6,7 @@
   - librespot was dropped: Spotify refuses its audio keys for this account (librespot issue #1649)
 - [x] Step 2: iced window: sidebar (Liked Songs + playlists), track list, click to play
 - [x] Step 2b: player bar (pause/skip/progress, live via a persistent Soloist connection); clicking a track should continue through the playlist; album art
-- [ ] Step 3: Noctalia-ish theme; replace the font-character control symbols (⏮ ⏸ ⏭) with real SVG icons (pause currently sits slightly off-centre)
+- [x] Step 3: Noctalia-ish theme; replace the font-character control symbols (⏮ ⏸ ⏭) with real SVG icons (pause currently sits slightly off-centre)
 - [ ] Step 4: system media integration (MPRIS): keyboard media keys + headphone buttons (play/pause/skip), now playing in the top bar and the desktop Spotify widget. Soloist doesn't register as a media player itself, so Rustify has to
   - Undecided: a small background part so media keys work with the window closed. Probably unneeded, since Rustify will live in the Hyprland scratchpad (always running, just hidden)
 
@@ -18,7 +18,8 @@ Navigation
 - Search (songs, albums, artists, playlists) (wanted)
 
 Now playing
-- Bigger cover art for the current song
+- Big cover art lives in the right-side now-playing panel; the player bar keeps its small 56 px thumbnail
+  for now (probably removed once the right panel exists)
 - Right-side "now playing" panel like Spotify's: big cover, song info, queue ("Next up") (queue view wanted)
 
 Library actions
