@@ -28,7 +28,15 @@ fn main() -> iced::Result {
         .title("Rustify")
         .theme(|_: &App| Theme::TokyoNight)
         .subscription(App::subscription)
-        .window_size((1100.0, 720.0))
+        .window(iced::window::Settings {
+            size: iced::Size::new(1100.0, 720.0),
+            // Matches rustify.desktop, so launchers and Hyprland rules can find the window.
+            platform_specific: iced::window::settings::PlatformSpecific {
+                application_id: "rustify".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
         .run()
 }
 

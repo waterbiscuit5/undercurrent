@@ -10,10 +10,42 @@
 - [ ] Step 4: system media integration (MPRIS): keyboard media keys + headphone buttons (play/pause/skip), now playing in the top bar and the desktop Spotify widget. Soloist doesn't register as a media player itself, so Rustify has to
   - Undecided: a small background part so media keys work with the window closed. Probably unneeded, since Rustify will live in the Hyprland scratchpad (always running, just hidden)
 
-## Later
-- Search
-- Queue view, shuffle/repeat, volume
-- Synced lyrics (needs an unofficial source)
+## Feel like normal Spotify (brainstorm 2026-12-04)
+Navigation
+- Click a song's album/artist (in lists and the player bar) to open its page
+- Album pages and artist pages
+- Back button (wanted); forward maybe
+- Search (songs, albums, artists, playlists) (wanted)
+
+Now playing
+- Bigger cover art for the current song
+- Right-side "now playing" panel like Spotify's: big cover, song info, queue ("Next up") (queue view wanted)
+
+Library actions
+- Add to playlist (needs playlist-modify scopes → one re-consent)
+- Like/unlike songs (♥) (needs user-library-modify) (wanted). MUST be its own one-click ♥ button,
+  separate from add-to-playlist. Don't merge them like Spotify's current "+"/save button
+- Right-click menu on songs: add to queue, add to playlist, go to album/artist, copy link (wanted)
+
+Nice to have
+- Keyboard shortcuts (space play/pause, arrows seek, Ctrl+F search) (most likely)
+- Cache the library on disk for instant startup, refresh in background (wanted)
+- Devices picker like Spotify's (send to phone/speaker) (maybe). Possible: Web API lists devices and can
+  transfer playback (scopes already granted). Catch: when playing elsewhere, Soloist isn't playing, so the
+  player bar has to follow the Web API's player state instead of Soloist's events
+
+DJ
+- DJ button: confirmed working 2026-12-04. Soloist plays DJ from
+  `play spotify:playlist:37i9dQZF1EYkqdzj48dyYq` (just send that URI)
+
+Caveats
+- Spotify's Web API has dropped/restricted recommendations, related artists and its own
+  algorithmic playlists (Discover Weekly, Daily Mix) for apps like this, so a home page with
+  recommendations probably isn't possible. Check each feature against the real API first.
+  Playback of these still works through Soloist if we know the URI (that's how DJ works).
+
+Skipped for now
+- Lyrics (rarely used; would need an unofficial source)
 
 ## Maybe: publish on GitHub
 Only if it turns out good. Things to sort out first:
