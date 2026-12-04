@@ -6,15 +6,18 @@
 
 mod soloist;
 mod spotify;
+mod theme;
 
 use std::{
     collections::HashMap,
+    sync::LazyLock,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use iced::{
-    Alignment, Element, Font, Length, Subscription, Task, Theme,
-    widget::{button, column, container, image, row, rule, scrollable, slider, space, text},
+    Alignment, Element, Font, Length, Subscription, Task,
+    Color,
+    widget::{button, column, container, image, row, rule, scrollable, slider, space, svg, text},
 };
 use serde_json::Value;
 use soloist::Remote;
@@ -26,7 +29,7 @@ fn main() -> iced::Result {
 
     iced::application(App::boot, App::update, App::view)
         .title("Rustify")
-        .theme(|_: &App| Theme::TokyoNight)
+        .theme(|app: &App| app.colors.theme())
         .subscription(App::subscription)
         .window(iced::window::Settings {
             size: iced::Size::new(1100.0, 720.0),
@@ -61,6 +64,8 @@ enum Msg {
     Soloist(soloist::Event),
     CoverLoaded(String, Result<image::Handle, String>),
     Tick,
+    /// Periodic check whether Noctalia's colours changed (wallpaper change).
+    CheckTheme,
     TogglePlay,
     Next,
     Prev,
@@ -187,6 +192,8 @@ struct App {
     seek_drag: Option<f64>,
     volume_drag: Option<f64>,
     status: String,
+    colors: theme::Colors,
+    theme_modified: Option<SystemTime>,
 }
 
 impl App {
@@ -209,6 +216,8 @@ impl App {
                 .unwrap_or_else(|| soloist::DEFAULT_WS.to_string()),
             device_name: cfg.device_name.unwrap_or_else(|| "Rustify".to_string()),
             status: "Signing in…".into(),
+            colors: theme::load().unwrap_or_default(),
+            theme_modified: theme::modified(),
             ..Self::default()
         };
         let sign_in = Task::perform(Api::sign_in(cfg.client_id), |r| {
@@ -218,7 +227,10 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Msg> {
-        let mut subs = vec![soloist::subscription(self.ws_url.clone()).map(Msg::Soloist)];
+        let mut subs = vec![
+            soloist::subscription(self.ws_url.clone()).map(Msg::Soloist),
+            iced::time::every(Duration::from_secs(3)).map(|_| Msg::CheckTheme),
+        ];
         if self.now.playing {
             // Redraw a few times a second so the progress bar moves.
             subs.push(iced::time::every(Duration::from_millis(250)).map(|_| Msg::Tick));
@@ -275,6 +287,15 @@ impl App {
             }
             Msg::CoverLoaded(_, Err(e)) => log::warn!("cover art: {e}"),
             Msg::Tick => {}
+            Msg::CheckTheme => {
+                let modified = theme::modified();
+                if modified != self.theme_modified {
+                    self.theme_modified = modified;
+                    if let Some(c) = theme::load() {
+                        self.colors = c;
+                    }
+                }
+            }
             Msg::TogglePlay => {
                 if let Some(r) = &self.remote {
                     if self.now.playing { r.pause() } else { r.resume() }
@@ -429,7 +450,11 @@ impl App {
         if !self.status.is_empty() {
             layout = layout.push(container(text(&self.status).size(12)).padding([4, 12]));
         }
-        layout.push(rule::horizontal(1)).push(self.player_bar()).into()
+        let surface = self.colors.surface;
+        layout
+            .push(rule::horizontal(1))
+            .push(container(self.player_bar()).style(move |_| surface_style(surface)))
+            .into()
     }
 
     fn sidebar(&self) -> Element<'_, Msg> {
@@ -443,17 +468,22 @@ impl App {
         };
 
         let mut list = column![
-            text("Library").size(12),
+            text("Library").size(12).color(self.colors.fg_dim),
             item("♥  Liked Songs", Source::Liked),
             space().height(8),
-            text("Playlists").size(12),
+            text("Playlists").size(12).color(self.colors.fg_dim),
         ]
         .spacing(2)
         .padding(8);
         for p in &self.playlists {
             list = list.push(item(&p.name, Source::Playlist(p.id.clone())));
         }
-        container(scrollable(list)).width(260).height(Length::Fill).into()
+        let surface = self.colors.surface;
+        container(scrollable(list))
+            .width(260)
+            .height(Length::Fill)
+            .style(move |_| surface_style(surface))
+            .into()
     }
 
     fn track_list(&self) -> Element<'_, Msg> {
@@ -493,7 +523,7 @@ impl App {
             let mut list = column![].spacing(1);
             for (i, t) in tracks.iter().enumerate() {
                 let current = t.uri == self.now.uri;
-                list = list.push(track_row(i, t, current, source.clone()));
+                list = list.push(track_row(i, t, current, source.clone(), &self.colors));
             }
             scrollable(list).height(Length::Fill).into()
         } else {
@@ -515,54 +545,70 @@ impl App {
         // Left: cover + title/artist.
         let cover: Element<'_, Msg> = match &self.cover {
             Some((url, handle)) if now.cover_url.as_ref() == Some(url) => {
-                image(handle.clone()).width(56).height(56).into()
+                image(handle.clone()).width(COVER).height(COVER).into()
             }
-            _ => container(text("")).width(56).height(56).into(),
+            _ => container(text("")).width(COVER).height(COVER).into(),
         };
         let info = column![
             text(if has_track { now.title.as_str() } else { "Nothing playing" }).size(14),
-            text(&now.artists).size(12),
+            text(&now.artists).size(12).color(self.colors.fg_dim),
         ]
         .spacing(2)
         .width(Length::Fill);
-        let left = row![cover, info].spacing(12).align_y(Alignment::Center).width(300);
+        let left = row![cover, info].spacing(14).align_y(Alignment::Center).width(320);
 
         // Centre: controls + progress.
-        let ctl = |label: &'static str, msg: Option<Msg>| {
-            button(text(label).size(16)).padding([4, 10]).style(button::text).on_press_maybe(msg)
-        };
+        let c = self.colors;
         let enabled = |m: Msg, ok: bool| (connected && ok).then_some(m);
-        // Shuffle and Repeat flank the controls at the same width, so
-        // play/pause sits dead centre above the progress bar.
-        let side = |label: &'static str, on: bool, msg: Option<Msg>| {
-            button(text(label).size(12).center().width(Length::Fill))
-                .width(76)
-                .padding([4, 0])
-                .style(if on { button::primary } else { button::text })
+        // Plain icon button; `on` tints it with the accent (shuffle/repeat).
+        let icon_btn = |handle: &svg::Handle, on: bool, msg: Option<Msg>| {
+            let tint = match (&msg, on) {
+                (None, _) => Color { a: 0.35, ..c.fg_dim },
+                (Some(_), true) => c.accent,
+                (Some(_), false) => c.fg,
+            };
+            button(icon(handle, 20.0, tint))
+                .width(40)
+                .height(36)
+                .padding(0)
+                .style(button::text)
                 .on_press_maybe(msg)
         };
-        let repeat_label = if now.repeat == "track" { "Repeat 1" } else { "Repeat" };
+        let repeat_icon = if now.repeat == "track" { &ICONS.repeat_one } else { &ICONS.repeat };
+        // Round accent play/pause button.
+        let play = button(icon(
+            if now.playing { &ICONS.pause } else { &ICONS.play },
+            20.0,
+            c.on_accent,
+        ))
+        .width(42)
+        .height(42)
+        .padding(0)
+        .style(|t, st| {
+            let mut s = button::primary(t, st);
+            s.border.radius = 21.0.into();
+            s
+        })
+        .on_press_maybe(enabled(Msg::TogglePlay, has_track));
+        // Symmetric row (icon, icon, play, icon, icon) so play/pause is centred.
         let controls = row![
-            side("Shuffle", now.shuffle, enabled(Msg::ToggleShuffle, has_track)),
-            ctl("⏮", enabled(Msg::Prev, now.can_prev)),
-            button(text(if now.playing { "⏸" } else { "▶" }).size(18))
-                .padding([4, 14])
-                .style(button::primary)
-                .on_press_maybe(enabled(Msg::TogglePlay, has_track)),
-            ctl("⏭", enabled(Msg::Next, now.can_next)),
-            side(repeat_label, now.repeat != "off", enabled(Msg::CycleRepeat, has_track)),
+            icon_btn(&ICONS.shuffle, now.shuffle, enabled(Msg::ToggleShuffle, has_track)),
+            icon_btn(&ICONS.prev, false, enabled(Msg::Prev, now.can_prev)),
+            play,
+            icon_btn(&ICONS.next, false, enabled(Msg::Next, now.can_next)),
+            icon_btn(repeat_icon, now.repeat != "off", enabled(Msg::CycleRepeat, has_track)),
         ]
-        .spacing(6)
+        .spacing(10)
         .align_y(Alignment::Center);
 
         let duration = now.duration_ms.max(1) as f64;
         let position = self.seek_drag.unwrap_or(now.current_position() as f64);
         let progress = row![
-            text(fmt_time(position as u64)).size(11),
+            text(fmt_time(position as u64)).size(11).color(c.fg_dim),
             slider(0.0..=duration, position, Msg::SeekDrag)
                 .on_release(Msg::SeekRelease)
                 .width(Length::Fill),
-            text(fmt_time(now.duration_ms)).size(11),
+            text(fmt_time(now.duration_ms)).size(11).color(c.fg_dim),
         ]
         .spacing(10)
         .align_y(Alignment::Center);
@@ -575,14 +621,14 @@ impl App {
         // Right: volume.
         let volume = self.volume_drag.unwrap_or(now.volume as f64);
         let right = row![
-            text("Vol").size(12),
+            text("Vol").size(12).color(c.fg_dim),
             slider(0.0..=100.0, volume, Msg::VolumeDrag)
                 .on_release(Msg::VolumeRelease)
                 .width(110),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
-        let right = container(right).width(300).align_right(Length::Fill);
+        let right = container(right).width(320).align_right(Length::Fill);
 
         container(
             row![left, container(centre).center_x(Length::Fill), right]
@@ -594,11 +640,21 @@ impl App {
     }
 }
 
-fn track_row(index: usize, t: &Track, current: bool, source: Source) -> Element<'_, Msg> {
+fn track_row<'a>(
+    index: usize,
+    t: &'a Track,
+    current: bool,
+    source: Source,
+    c: &theme::Colors,
+) -> Element<'a, Msg> {
     let line = row![
-        text((index + 1).to_string()).size(13).width(36),
-        column![text(&t.name).size(14), text(&t.artists).size(12)].width(Length::Fill),
-        text(fmt_time(t.duration_ms)).size(13),
+        text((index + 1).to_string()).size(13).width(36).color(c.fg_dim),
+        column![
+            text(&t.name).size(14).color(if current { c.accent } else { c.fg }),
+            text(&t.artists).size(12).color(c.fg_dim),
+        ]
+        .width(Length::Fill),
+        text(fmt_time(t.duration_ms)).size(13).color(c.fg_dim),
     ]
     .spacing(12)
     .align_y(Alignment::Center);
@@ -620,4 +676,50 @@ async fn fetch_image(url: String) -> Result<image::Handle, String> {
         .await
         .map_err(|e| e.to_string())?;
     Ok(image::Handle::from_bytes(bytes))
+}
+
+/// Player-bar cover size in pixels.
+const COVER: f32 = 56.0;
+
+/// Control icons, embedded at build time (see assets/icons/README.md to swap them).
+struct Icons {
+    play: svg::Handle,
+    pause: svg::Handle,
+    prev: svg::Handle,
+    next: svg::Handle,
+    shuffle: svg::Handle,
+    repeat: svg::Handle,
+    repeat_one: svg::Handle,
+}
+
+static ICONS: LazyLock<Icons> = LazyLock::new(|| {
+    let h = |bytes: &'static [u8]| svg::Handle::from_memory(bytes);
+    Icons {
+        play: h(include_bytes!("../assets/icons/play.svg")),
+        pause: h(include_bytes!("../assets/icons/pause.svg")),
+        prev: h(include_bytes!("../assets/icons/prev.svg")),
+        next: h(include_bytes!("../assets/icons/next.svg")),
+        shuffle: h(include_bytes!("../assets/icons/shuffle.svg")),
+        repeat: h(include_bytes!("../assets/icons/repeat.svg")),
+        repeat_one: h(include_bytes!("../assets/icons/repeat-one.svg")),
+    }
+});
+
+/// An icon of `size` px, tinted `color`, centred in whatever holds it.
+fn icon<'a>(handle: &svg::Handle, size: f32, color: Color) -> Element<'a, Msg> {
+    container(
+        svg(handle.clone())
+            .width(size)
+            .height(size)
+            .style(move |_, _| svg::Style { color: Some(color) }),
+    )
+    .center(Length::Fill)
+    .into()
+}
+
+fn surface_style(bg: Color) -> container::Style {
+    container::Style {
+        background: Some(bg.into()),
+        ..container::Style::default()
+    }
 }
