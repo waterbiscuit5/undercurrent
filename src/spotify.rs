@@ -112,6 +112,11 @@ pub struct Artist {
     pub id: String,
     pub name: String,
     pub uri: String,
+    /// Profile photo (square); a ~320 px size when Spotify offers one.
+    pub image_url: Option<String>,
+    /// Stand-in for "top tracks" (that endpoint is 403): Spotify's search
+    /// ranking for `artist:"Name"`, deduplicated, up to 10.
+    pub popular: Vec<Track>,
     /// Albums, then singles/EPs, newest first within each.
     pub albums: Vec<AlbumSummary>,
 }
@@ -230,12 +235,58 @@ impl Api {
             .await?;
         let mut albums: Vec<AlbumSummary> = items.iter().filter_map(parse_album).collect();
         albums.sort_by(|x, y| (x.kind != "album").cmp(&(y.kind != "album")).then(y.year.cmp(&x.year)));
+        let name = a["name"].as_str().unwrap_or("Artist").to_string();
+        // Popular songs are nice-to-have: don't fail the whole page over them.
+        let popular = self.artist_popular(id, &name).await.unwrap_or_else(|e| {
+            log::warn!("popular songs for {name}: {e:#}");
+            Vec::new()
+        });
+        // Images come largest first (640, 320, 160); 320 is plenty for a round photo.
+        let images = a["images"].as_array().cloned().unwrap_or_default();
+        let image_url = images
+            .iter()
+            .find(|i| i["width"].as_u64().is_some_and(|w| (160..=320).contains(&w)))
+            .or(images.first())
+            .and_then(|i| i["url"].as_str())
+            .map(str::to_string);
         Ok(Artist {
             id: id.to_string(),
-            name: a["name"].as_str().unwrap_or("Artist").to_string(),
             uri: a["uri"].as_str().unwrap_or_default().to_string(),
+            image_url,
+            name,
+            popular,
             albums,
         })
+    }
+
+    /// Approximate an artist's top songs by searching `artist:"Name"`, which
+    /// Spotify ranks roughly by popularity. Two pages (search allows 10 per
+    /// page), keep only songs by this artist, merge remaster/edit duplicates.
+    async fn artist_popular(&self, id: &str, name: &str) -> Result<Vec<Track>> {
+        let mut found: Vec<Track> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for offset in ["0", "10"] {
+            let url = reqwest::Url::parse_with_params(
+                &format!("{API}/search"),
+                &[
+                    ("q", format!("artist:\"{name}\"").as_str()),
+                    ("type", "track"),
+                    ("limit", "10"),
+                    ("offset", offset),
+                ],
+            )?;
+            let r = self.get(url.as_str()).await?;
+            for t in r["tracks"]["items"].as_array().into_iter().flatten().filter_map(parse_track) {
+                if t.artist_refs.iter().any(|a| a.id == id) && seen.insert(base_title(&t.name)) {
+                    found.push(t);
+                }
+            }
+            if found.len() >= 10 {
+                break;
+            }
+        }
+        found.truncate(10);
+        Ok(found)
     }
 
     /// Search songs, albums, artists and playlists (Spotify allows 10 of each).
@@ -353,6 +404,13 @@ fn parse_refs(v: &Value) -> Vec<Ref> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// "Money For Nothing (Single Edit) - 2022 Remaster" -> "money for nothing",
+/// so versions of the same song count once.
+fn base_title(name: &str) -> String {
+    let cut = name.find(" - ").into_iter().chain(name.find(" (")).min().unwrap_or(name.len());
+    name[..cut].trim().to_lowercase()
 }
 
 pub fn join_names(refs: &[Ref]) -> String {

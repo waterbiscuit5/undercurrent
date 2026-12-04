@@ -30,6 +30,10 @@ impl Remote {
     pub fn play_uri(&self, uri: &str) {
         self.send(json!({ "type": "command", "command": "play", "uri": uri }));
     }
+    /// Queue a track to play after the current one (track URIs only).
+    pub fn add_to_queue(&self, uri: &str) {
+        self.send(json!({ "type": "command", "command": "add_to_queue", "uri": uri }));
+    }
     pub fn resume(&self) {
         self.command("play");
     }

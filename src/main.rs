@@ -12,17 +12,20 @@ mod theme;
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::LazyLock,
+    sync::{
+        LazyLock,
+        atomic::{AtomicU32, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use iced::{
     Alignment, Element, Font, Length, Subscription, Task,
     Color,
-    keyboard,
+    Point, keyboard,
     widget::{
-        Id, button, column, container, image, row, rule, scrollable, slider, space, svg, text,
-        text_input,
+        Id, button, column, container, image, mouse_area, opaque, pin, row, rule, scrollable,
+        slider, space, stack, svg, text, text_input,
     },
 };
 use serde_json::Value;
@@ -59,6 +62,8 @@ enum Source {
     Search(String),
     /// Your liked songs by one artist (shown on their page).
     ArtistLiked(String),
+    /// An artist's popular songs (search-based stand-in for top tracks).
+    ArtistPopular(String),
 }
 
 /// A page in the main area. Navigation keeps a history of these for Back.
@@ -67,6 +72,22 @@ enum View {
     Tracks(Source),
     Artist(String), // artist id
     Search(String), // query
+}
+
+/// What a right-click menu item does.
+#[derive(Debug, Clone)]
+enum MenuAction {
+    Play(Source, usize),
+    AddToQueue(String), // track uri
+    Go(View),
+    CopyLink(String), // track uri
+}
+
+/// An open right-click menu: the song it's for and where it was opened.
+struct Menu {
+    source: Source,
+    index: usize,
+    at: Point,
 }
 
 /// DJ: not listed by the Web API, but Soloist plays it from this URI.
@@ -85,6 +106,11 @@ enum Msg {
     SearchInput(String),
     SearchSubmit,
     Key(keyboard::Event),
+    /// Right-clicked a song: open the menu for it at the cursor.
+    OpenMenu(Source, usize),
+    CloseMenu,
+    /// A menu choice (the menu closes after any of these).
+    MenuAction(MenuAction),
     /// Clicked a track: play it and carry on through its list.
     PlayTrack(Source, usize),
     /// Web API couldn't start it in context; fall back to just this track.
@@ -93,6 +119,7 @@ enum Msg {
     Soloist(soloist::Event),
     Mpris(mpris::Event),
     CoverLoaded(String, Result<image::Handle, String>),
+    ArtistImage(String, Result<image::Handle, String>), // artist id
     Tick,
     /// Periodic check whether Noctalia's colours changed (wallpaper change).
     CheckTheme,
@@ -259,7 +286,9 @@ struct App {
     albums: HashMap<String, Album>,
     artists: HashMap<String, Artist>,
     searches: HashMap<String, SearchResults>,
+    artist_images: HashMap<String, image::Handle>,
     search_input: String,
+    menu: Option<Menu>,
     now: NowPlaying,
     cover: Option<(String, image::Handle)>,
     /// Slider positions while being dragged (sent to Soloist on release).
@@ -318,6 +347,8 @@ impl App {
             iced::time::every(Duration::from_secs(3)).map(|_| Msg::CheckTheme),
             // Only keys not used by a widget (so typing in search doesn't pause).
             keyboard::listen().map(Msg::Key),
+            // Records cursor position and window size without producing messages.
+            iced::event::listen_with(track_pointer),
         ];
         if self.now.playing {
             // Redraw a few times a second so the progress bar moves.
@@ -460,7 +491,12 @@ impl App {
                             })
                             .unwrap_or_default();
                         self.tracks.insert(Source::ArtistLiked(id.clone()), liked_by);
-                        self.artists.insert(id, artist);
+                        self.tracks.insert(Source::ArtistPopular(id.clone()), artist.popular.clone());
+                        let photo = artist.image_url.clone();
+                        self.artists.insert(id.clone(), artist);
+                        if let Some(url) = photo {
+                            return Task::perform(fetch_image(url), move |r| Msg::ArtistImage(id.clone(), r));
+                        }
                     }
                     Err(e) => self.status = format!("Couldn't load artist: {e}"),
                 }
@@ -486,6 +522,29 @@ impl App {
                 }
             }
             Msg::Key(ev) => return self.on_key(ev),
+            Msg::OpenMenu(source, index) => {
+                self.menu = Some(Menu { source, index, at: cursor_position() });
+            }
+            Msg::CloseMenu => self.menu = None,
+            Msg::MenuAction(action) => {
+                self.menu = None;
+                match action {
+                    MenuAction::Play(source, index) => return self.play_track(source, index),
+                    MenuAction::AddToQueue(uri) => match &self.remote {
+                        Some(r) => {
+                            r.add_to_queue(&uri);
+                            self.status = "Added to queue".into();
+                        }
+                        None => self.status = "Not connected to Soloist".into(),
+                    },
+                    MenuAction::Go(view) => return self.navigate(view),
+                    MenuAction::CopyLink(uri) => {
+                        let id = uri.rsplit(':').next().unwrap_or_default();
+                        self.status = "Link copied".into();
+                        return iced::clipboard::write(format!("https://open.spotify.com/track/{id}"));
+                    }
+                }
+            }
             Msg::PlayTrack(source, index) => return self.play_track(source, index),
             Msg::PlayTrackFailed(uri, e) => {
                 log::warn!("Web API play failed: {e}");
@@ -506,6 +565,10 @@ impl App {
                 }
             }
             Msg::CoverLoaded(_, Err(e)) => log::warn!("cover art: {e}"),
+            Msg::ArtistImage(id, Ok(handle)) => {
+                self.artist_images.insert(id, handle);
+            }
+            Msg::ArtistImage(_, Err(e)) => log::warn!("artist photo: {e}"),
             Msg::Tick => {
                 // Clients poll the position; keep it fresh while playing.
                 if let Some(h) = &self.mpris {
@@ -712,6 +775,7 @@ impl App {
             return Task::none();
         };
         match key.as_ref() {
+            Key::Named(Named::Escape) if self.menu.is_some() => self.menu = None,
             Key::Named(Named::Space) => return self.handle(Msg::TogglePlay),
             Key::Character("f") if modifiers.command() => {
                 return iced::widget::operation::focus(Id::new(SEARCH_ID));
@@ -747,7 +811,7 @@ impl App {
                 None => PlayRequest::Tracks(vec![track_uri.clone()]),
             },
             // No context URI for these; hand over the list from here (up to 100).
-            Source::Liked | Source::Search(_) | Source::ArtistLiked(_) => {
+            Source::Liked | Source::Search(_) | Source::ArtistLiked(_) | Source::ArtistPopular(_) => {
                 PlayRequest::Tracks(tracks.iter().skip(index).take(100).map(|t| t.uri.clone()).collect())
             }
         };
@@ -765,14 +829,117 @@ impl App {
 
     fn view(&self) -> Element<'_, Msg> {
         let body = row![self.sidebar(), rule::vertical(1), self.page()].height(Length::Fill);
-        let mut layout = column![body];
+        let mut layout = column![self.top_bar(), body];
         if !self.status.is_empty() {
             layout = layout.push(container(text(&self.status).size(12)).padding([4, 12]));
         }
         let surface = self.colors.surface;
-        layout
+        let base = layout
             .push(rule::horizontal(1))
-            .push(container(self.player_bar()).style(move |_| surface_style(surface)))
+            .push(container(self.player_bar()).style(move |_| surface_style(surface)));
+        match self.context_menu() {
+            Some(menu) => stack![base, menu].into(),
+            None => base.into(),
+        }
+    }
+
+    /// The right-click menu, drawn over everything. Clicking anywhere outside
+    /// it (left or right) closes it.
+    fn context_menu(&self) -> Option<Element<'_, Msg>> {
+        let m = self.menu.as_ref()?;
+        let t = self.tracks.get(&m.source)?.get(m.index)?;
+        let c = self.colors;
+        let item = |label: String, action: MenuAction| {
+            button(text(label).size(14))
+                .width(Length::Fill)
+                .padding([7, 12])
+                .style(button::text)
+                .on_press(Msg::MenuAction(action))
+        };
+        let mut items = column![
+            item("Play".into(), MenuAction::Play(m.source.clone(), m.index)),
+            item("Add to queue".into(), MenuAction::AddToQueue(t.uri.clone())),
+        ];
+        if let Some(a) = &t.album {
+            items = items.push(item(
+                "Go to album".into(),
+                MenuAction::Go(View::Tracks(Source::Album(a.id.clone()))),
+            ));
+        }
+        for a in &t.artist_refs {
+            let label = if t.artist_refs.len() == 1 { "Go to artist".into() } else { format!("Go to {}", a.name) };
+            items = items.push(item(label, MenuAction::Go(View::Artist(a.id.clone()))));
+        }
+        items = items.push(item("Copy song link".into(), MenuAction::CopyLink(t.uri.clone())));
+
+        const W: f32 = 230.0;
+        let rows = 3 + t.album.is_some() as usize + t.artist_refs.len();
+        let h = rows as f32 * 32.0 + 12.0;
+        // Keep the menu on screen: flip left/up near the right/bottom edges.
+        let (win_w, win_h) = window_size();
+        let x = if m.at.x + W > win_w { (m.at.x - W).max(0.0) } else { m.at.x };
+        let y = if m.at.y + h > win_h { (m.at.y - h).max(0.0) } else { m.at.y };
+
+        let panel = container(items.width(W))
+            .padding(6)
+            .style(move |_| container::Style {
+                background: Some(c.surface.into()),
+                border: iced::Border { radius: 10.0.into(), width: 1.0, color: Color { a: 0.15, ..c.fg } },
+                shadow: iced::Shadow {
+                    color: Color { a: 0.45, ..Color::BLACK },
+                    offset: iced::Vector::new(0.0, 6.0),
+                    blur_radius: 18.0,
+                },
+                ..container::Style::default()
+            });
+        let catcher = mouse_area(container(space()).width(Length::Fill).height(Length::Fill))
+            .on_press(Msg::CloseMenu)
+            .on_right_press(Msg::CloseMenu);
+        Some(opaque(stack![catcher, pin(opaque(panel)).x(x).y(y)]).into())
+    }
+
+    /// Top strip with a rounded search pill, centred like Spotify's.
+    fn top_bar(&self) -> Element<'_, Msg> {
+        let c = self.colors;
+        let input = text_input("What do you want to play?  (Ctrl+F)", &self.search_input)
+            .id(Id::new(SEARCH_ID))
+            .on_input(Msg::SearchInput)
+            .on_submit(Msg::SearchSubmit)
+            .padding([8, 4])
+            .size(14)
+            .style(move |t, st| text_input::Style {
+                // The pill around it draws the background and border.
+                background: Color::TRANSPARENT.into(),
+                border: iced::Border::default(),
+                placeholder: c.fg_dim,
+                value: c.fg,
+                ..text_input::default(t, st)
+            });
+        let pill = container(
+            // Fixed-size svg: icon() fills its parent, which would stretch the pill.
+            row![
+                svg(ICONS.search.clone())
+                    .width(16)
+                    .height(16)
+                    .style(move |_, _| svg::Style { color: Some(c.fg_dim) }),
+                input
+            ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+        )
+        .padding([0, 14])
+        .max_width(520)
+        .style(move |_| container::Style {
+            background: Some(c.surface.into()),
+            border: iced::Border {
+                radius: 22.0.into(),
+                width: 1.0,
+                color: Color { a: 0.12, ..c.fg },
+            },
+            ..container::Style::default()
+        });
+        container(container(pill).center_x(Length::Fill))
+            .padding([10, 16])
             .into()
     }
 
@@ -787,12 +954,6 @@ impl App {
                 .on_press(Msg::Navigate(View::Tracks(source)))
         };
 
-        let search = text_input("Search  (Ctrl+F)", &self.search_input)
-            .id(Id::new(SEARCH_ID))
-            .on_input(Msg::SearchInput)
-            .on_submit(Msg::SearchSubmit)
-            .padding([8, 12])
-            .size(14);
         let dj = button(text("✦  DJ").size(14))
             .width(Length::Fill)
             .padding([6, 12])
@@ -800,8 +961,6 @@ impl App {
             .on_press(Msg::PlayUri(DJ_URI.into()));
 
         let mut list = column![
-            search,
-            space().height(8),
             text("Library").size(12).color(self.colors.fg_dim),
             dj,
             item("♥  Liked Songs", Source::Liked),
@@ -876,19 +1035,33 @@ impl App {
             View::Tracks(Source::Search(q)) | View::Search(q) => {
                 (format!("Results for \u{201c}{q}\u{201d}"), dim(String::new(), c), None)
             }
-            View::Tracks(Source::ArtistLiked(_)) => ("Liked songs".into(), dim(String::new(), c), None),
+            View::Tracks(Source::ArtistLiked(_) | Source::ArtistPopular(_)) => {
+                ("Songs".into(), dim(String::new(), c), None)
+            }
             View::Artist(id) => match self.artists.get(id) {
                 Some(a) => (a.name.clone(), dim("Artist".into(), c), Some(a.uri.clone())),
                 None => ("Artist".into(), dim(String::new(), c), None),
             },
         };
-        let mut title_row = row![back, text(title).size(26).font(bold)]
-            .spacing(10)
-            .align_y(Alignment::Center);
+        let mut title_row = row![back].spacing(10).align_y(Alignment::Center);
+        // Round profile photo on artist pages.
+        if let View::Artist(id) = view
+            && let Some(photo) = self.artist_images.get(id)
+        {
+            title_row = title_row.push(
+                image(photo.clone())
+                    .width(ARTIST_PHOTO)
+                    .height(ARTIST_PHOTO)
+                    .content_fit(iced::ContentFit::Cover)
+                    .border_radius(ARTIST_PHOTO / 2.0),
+            );
+        }
+        // Title with its subtitle underneath, as one block beside the back button/photo.
+        title_row = title_row.push(column![text(title).size(26).font(bold), subtitle].spacing(2));
         if let Some(uri) = play {
             title_row = title_row.push(space().width(6)).push(play_btn(uri));
         }
-        let header = column![title_row, container(subtitle).padding([0, 44])].spacing(2);
+        let header = title_row;
 
         let loading = self.pending.contains(view);
         let body: Element<'_, Msg> = match view {
@@ -932,6 +1105,10 @@ impl App {
     fn artist_body<'a>(&'a self, a: &'a Artist) -> Element<'a, Msg> {
         let c = &self.colors;
         let mut col = column![].spacing(10);
+        let popular = Source::ArtistPopular(a.id.clone());
+        if let Some(t) = self.tracks.get(&popular).filter(|t| !t.is_empty()) {
+            col = col.push(section("Popular", c)).push(self.track_list(&popular, t));
+        }
         let liked = Source::ArtistLiked(a.id.clone());
         if let Some(t) = self.tracks.get(&liked).filter(|t| !t.is_empty()) {
             col = col.push(section("Your liked songs", c)).push(self.track_list(&liked, t));
@@ -1147,12 +1324,16 @@ fn track_row<'a>(
     line = line.push(text(fmt_time(t.duration_ms)).size(13).color(c.fg_dim));
 
     // Clicking the row plays; the artist/album links inside take their own clicks.
-    button(line)
-        .width(Length::Fill)
-        .padding([6, 12])
-        .style(if current { button::secondary } else { button::text })
-        .on_press(Msg::PlayTrack(source, index))
-        .into()
+    // Right-click opens the song menu.
+    mouse_area(
+        button(line)
+            .width(Length::Fill)
+            .padding([6, 12])
+            .style(if current { button::secondary } else { button::text })
+            .on_press(Msg::PlayTrack(source.clone(), index)),
+    )
+    .on_right_press(Msg::OpenMenu(source, index))
+    .into()
 }
 
 /// One album in a list: name (+ artists) and year; click to open it.
@@ -1222,6 +1403,45 @@ fn capitalise(s: &str) -> String {
     ch.next().map(|f| f.to_uppercase().chain(ch).collect()).unwrap_or_default()
 }
 
+// Cursor position and window size, kept up to date by `track_pointer`.
+// iced doesn't say where a right-click happened, and turning every mouse move
+// into a message would redraw the whole window constantly, so we stash these
+// quietly instead and read them when a menu opens.
+static CURSOR_X: AtomicU32 = AtomicU32::new(0);
+static CURSOR_Y: AtomicU32 = AtomicU32::new(0);
+static WIN_W: AtomicU32 = AtomicU32::new(0);
+static WIN_H: AtomicU32 = AtomicU32::new(0);
+
+fn track_pointer(ev: iced::Event, _: iced::event::Status, _: iced::window::Id) -> Option<Msg> {
+    match ev {
+        iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+            CURSOR_X.store(position.x.to_bits(), Ordering::Relaxed);
+            CURSOR_Y.store(position.y.to_bits(), Ordering::Relaxed);
+        }
+        iced::Event::Window(iced::window::Event::Resized(size))
+        | iced::Event::Window(iced::window::Event::Opened { size, .. }) => {
+            WIN_W.store(size.width.to_bits(), Ordering::Relaxed);
+            WIN_H.store(size.height.to_bits(), Ordering::Relaxed);
+        }
+        _ => {}
+    }
+    None
+}
+
+fn cursor_position() -> Point {
+    Point::new(
+        f32::from_bits(CURSOR_X.load(Ordering::Relaxed)),
+        f32::from_bits(CURSOR_Y.load(Ordering::Relaxed)),
+    )
+}
+
+fn window_size() -> (f32, f32) {
+    let w = f32::from_bits(WIN_W.load(Ordering::Relaxed));
+    let h = f32::from_bits(WIN_H.load(Ordering::Relaxed));
+    // Before the first resize event, assume the starting size.
+    if w > 0.0 { (w, h) } else { (1100.0, 720.0) }
+}
+
 /// Widget id of the search box (Ctrl+F focuses it).
 const SEARCH_ID: &str = "search";
 
@@ -1236,12 +1456,16 @@ async fn fetch_image(url: String) -> Result<image::Handle, String> {
     Ok(image::Handle::from_bytes(bytes))
 }
 
+/// Artist page photo diameter in pixels.
+const ARTIST_PHOTO: f32 = 160.0;
+
 /// Player-bar cover size in pixels.
 const COVER: f32 = 56.0;
 
 /// Control icons, embedded at build time (see assets/icons/README.md to swap them).
 struct Icons {
     back: svg::Handle,
+    search: svg::Handle,
     play: svg::Handle,
     pause: svg::Handle,
     prev: svg::Handle,
@@ -1255,6 +1479,7 @@ static ICONS: LazyLock<Icons> = LazyLock::new(|| {
     let h = |bytes: &'static [u8]| svg::Handle::from_memory(bytes);
     Icons {
         back: h(include_bytes!("../assets/icons/back.svg")),
+        search: h(include_bytes!("../assets/icons/search.svg")),
         play: h(include_bytes!("../assets/icons/play.svg")),
         pause: h(include_bytes!("../assets/icons/pause.svg")),
         prev: h(include_bytes!("../assets/icons/prev.svg")),
