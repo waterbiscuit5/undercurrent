@@ -17,6 +17,10 @@ Navigation
 - Back button (wanted); forward maybe
 - Search (songs, albums, artists, playlists) (wanted)
 
+Sidebar
+- Idea: collapsible library sidebar. Collapsed = a slim column of playlist covers (like Spotify's),
+  expanded = names as now
+
 Now playing
 - Big cover art lives in the right-side now-playing panel; the player bar keeps its small 56 px thumbnail
   for now (probably removed once the right panel exists)
@@ -34,6 +38,22 @@ Nice to have
 - Devices picker like Spotify's (send to phone/speaker) (maybe). Possible: Web API lists devices and can
   transfer playback (scopes already granted). Catch: when playing elsewhere, Soloist isn't playing, so the
   player bar has to follow the Web API's player state instead of Soloist's events
+
+Home page (planned 2026-12-04, from an API probe)
+- Sections the user wants: your playlists, "Jump back in" (recent playlists/albums, from the
+  `context` of recently played items), DJ (big button), recently played songs
+- Layout (modelled on the real Spotify home, minus what the API blocks):
+  1. Shortcut grid on top: 8 tiles, 4×2 (cover + name). DJ, Liked Songs, then the most recently
+     played playlists/albums/artists (from recently played contexts). Click to open, ▶ to play
+  2. "Recents" row below: big covers of recent playlists/albums/artists
+  - Not included: "Picked for you" (recommendations), New Music Friday/Release Radar/editorial
+    rows (blocked), Music/Podcasts/Audiobooks filters (music only)
+- Needs scope `user-read-recently-played` (one more browser approval); recently-played
+  returned "Insufficient client scope" before that, so recheck after granting
+- Possible extras, not chosen: top artists/tracks (`user-top-read`), saved albums (works now),
+  followed artists (`user-follow-read`), "new from artists you follow" (untested)
+- Blocked: new releases, featured playlists, categories (403); recommendations (404);
+  Made For You mixes can't be listed. DJ's playlist info is 404 but Soloist still plays it
 
 DJ
 - DJ button: confirmed working 2026-12-04. Soloist plays DJ from
