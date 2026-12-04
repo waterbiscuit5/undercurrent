@@ -4,6 +4,7 @@
 //! systemd user service). Rustify reads your library through the Web API,
 //! keeps a live connection to Soloist for the player bar, and tells it what to play.
 
+mod mpris;
 mod soloist;
 mod spotify;
 mod theme;
@@ -62,6 +63,7 @@ enum Msg {
     PlayTrackFailed(String, String), // track uri, error
     PlayUri(String),
     Soloist(soloist::Event),
+    Mpris(mpris::Event),
     CoverLoaded(String, Result<image::Handle, String>),
     Tick,
     /// Periodic check whether Noctalia's colours changed (wallpaper change).
@@ -83,6 +85,8 @@ struct NowPlaying {
     uri: String,
     title: String,
     artists: String,
+    artist_list: Vec<String>,
+    album: String,
     duration_ms: u64,
     cover_url: Option<String>,
     playing: bool,
@@ -107,16 +111,21 @@ impl NowPlaying {
                 let deco = &item["decorations"];
                 self.uri = item["uri"].as_str().unwrap_or_default().to_string();
                 self.title = deco["identity"]["name"].as_str().unwrap_or_default().to_string();
-                self.artists = deco["creators"]
+                self.artist_list = deco["creators"]
                     .as_array()
                     .or_else(|| item["creators"].as_array())
                     .map(|c| {
                         c.iter()
                             .filter_map(|a| a["entity"]["decorations"]["identity"]["name"].as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
+                            .map(str::to_string)
+                            .collect()
                     })
                     .unwrap_or_default();
+                self.artists = self.artist_list.join(", ");
+                self.album = deco["parent"]["entity"]["decorations"]["identity"]["name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
                 self.duration_ms = deco["playback"]["duration_ms"]
                     .as_u64()
                     .or_else(|| item["playback"]["duration_ms"].as_u64())
@@ -181,6 +190,9 @@ struct App {
     ws_url: String,
     device_name: String,
     remote: Option<Remote>,
+    mpris: Option<mpris::Handle>,
+    /// What we last told MPRIS, so we only send real changes.
+    mpris_sent: mpris::State,
     playlists: Vec<Playlist>,
     selected: Option<Source>,
     /// Track lists already fetched, so switching back is instant.
@@ -229,6 +241,7 @@ impl App {
     fn subscription(&self) -> Subscription<Msg> {
         let mut subs = vec![
             soloist::subscription(self.ws_url.clone()).map(Msg::Soloist),
+            mpris::subscription().map(Msg::Mpris),
             iced::time::every(Duration::from_secs(3)).map(|_| Msg::CheckTheme),
         ];
         if self.now.playing {
@@ -239,6 +252,75 @@ impl App {
     }
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
+        let task = self.handle(msg);
+        self.sync_mpris();
+        task
+    }
+
+    /// Tell MPRIS (top bar, widget, media keys) about any change in what's playing.
+    fn sync_mpris(&mut self) {
+        let Some(h) = &self.mpris else { return };
+        let n = &self.now;
+        let state = mpris::State {
+            uri: n.uri.clone(),
+            title: n.title.clone(),
+            artists: n.artist_list.clone(),
+            album: n.album.clone(),
+            duration_ms: n.duration_ms,
+            art_url: n.cover_url.clone(),
+            playing: n.playing,
+            volume: n.volume,
+            shuffle: n.shuffle,
+            repeat: n.repeat.clone(),
+            can_prev: n.can_prev,
+            can_next: n.can_next,
+        };
+        if state != self.mpris_sent {
+            h.send(mpris::Update::State(state.clone()));
+            h.send(mpris::Update::Position(n.current_position()));
+            self.mpris_sent = state;
+        }
+    }
+
+    fn on_mpris(&mut self, ev: mpris::Event) -> Task<Msg> {
+        use mpris::Command as C;
+        match ev {
+            mpris::Event::Ready(h) => {
+                self.mpris = Some(h);
+                self.mpris_sent = mpris::State::default();
+            }
+            mpris::Event::Failed(e) => {
+                log::warn!("MPRIS unavailable: {e}");
+                self.status = format!("Media keys unavailable: {e}");
+            }
+            mpris::Event::Command(cmd) => {
+                let Some(r) = &self.remote else { return Task::none() };
+                match cmd {
+                    C::PlayPause => if self.now.playing { r.pause() } else { r.resume() },
+                    C::Play => r.resume(),
+                    C::Pause => r.pause(),
+                    C::Next => r.next(),
+                    C::Previous => r.prev(),
+                    C::SeekBy(delta) => {
+                        let pos = (self.now.current_position() as i64 + delta)
+                            .clamp(0, self.now.duration_ms as i64) as u64;
+                        r.seek(pos);
+                    }
+                    C::SetPosition(ms) => r.seek(ms.min(self.now.duration_ms)),
+                    C::SetVolume(v) => r.set_volume(v),
+                    C::SetShuffle(on) => r.set_shuffle(on),
+                    C::SetRepeat(mode) => r.set_repeat(&mode),
+                    C::Raise => {
+                        return iced::window::latest()
+                            .and_then(iced::window::gain_focus);
+                    }
+                }
+            }
+        }
+        Task::none()
+    }
+
+    fn handle(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::SignedIn(Ok(api)) => {
                 self.api = Some(api.clone());
@@ -280,13 +362,19 @@ impl App {
                 None => self.status = "Not connected to Soloist".into(),
             },
             Msg::Soloist(ev) => return self.on_soloist(ev),
+            Msg::Mpris(ev) => return self.on_mpris(ev),
             Msg::CoverLoaded(url, Ok(handle)) => {
                 if self.now.cover_url.as_deref() == Some(url.as_str()) {
                     self.cover = Some((url, handle));
                 }
             }
             Msg::CoverLoaded(_, Err(e)) => log::warn!("cover art: {e}"),
-            Msg::Tick => {}
+            Msg::Tick => {
+                // Clients poll the position; keep it fresh while playing.
+                if let Some(h) = &self.mpris {
+                    h.send(mpris::Update::Position(self.now.current_position()));
+                }
+            }
             Msg::CheckTheme => {
                 let modified = theme::modified();
                 if modified != self.theme_modified {
@@ -334,6 +422,9 @@ impl App {
                     // Move the bar now rather than waiting for Soloist's echo.
                     self.now.position_ms = v as u64;
                     self.now.position_at = now_ms();
+                    if let Some(h) = &self.mpris {
+                        h.send(mpris::Update::Seeked(v as u64));
+                    }
                 }
             }
             Msg::VolumeDrag(v) => self.volume_drag = Some(v),
@@ -370,6 +461,12 @@ impl App {
                             "Soloist isn't logged in; pick \"Rustify\" once from the Spotify app".into();
                     }
                     _ => self.now.apply(&v),
+                }
+                // Soloist re-syncs position after seeks (from anywhere); pass the jump on.
+                if v["type"] == "position_sync"
+                    && let Some(h) = &self.mpris
+                {
+                    h.send(mpris::Update::Seeked(self.now.current_position()));
                 }
                 // New song: fetch its cover if we don't have it.
                 if let Some(url) = self.now.cover_url.clone()
