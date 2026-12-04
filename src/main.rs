@@ -30,7 +30,10 @@ use iced::{
 };
 use serde_json::Value;
 use soloist::Remote;
-use spotify::{Album, Api, Artist, PlayRequest, Playlist, Ref, SearchResults, Track};
+use spotify::{
+    Album, Api, Artist, DJ_URI, HomeEntry, HomeItem, HomeKind, PlayRequest, Playlist, Ref,
+    SearchResults, Track,
+};
 
 fn main() -> iced::Result {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("rustify=info"))
@@ -69,6 +72,7 @@ enum Source {
 /// A page in the main area. Navigation keeps a history of these for Back.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum View {
+    Home,
     Tracks(Source),
     Artist(String), // artist id
     Search(String), // query
@@ -90,8 +94,7 @@ struct Menu {
     at: Point,
 }
 
-/// DJ: not listed by the Web API, but Soloist plays it from this URI.
-const DJ_URI: &str = "spotify:playlist:37i9dQZF1EYkqdzj48dyYq";
+
 
 #[derive(Debug, Clone)]
 enum Msg {
@@ -120,6 +123,11 @@ enum Msg {
     Mpris(mpris::Event),
     CoverLoaded(String, Result<image::Handle, String>),
     ArtistImage(String, Result<image::Handle, String>), // artist id
+    HomeLoaded(Result<Vec<HomeEntry>, String>),
+    /// A cover for a home tile/card (keyed by URL).
+    ImageLoaded(String, Result<image::Handle, String>),
+    /// ▶ on a home tile.
+    PlayEntry(HomeEntry),
     Tick,
     /// Periodic check whether Noctalia's colours changed (wallpaper change).
     CheckTheme,
@@ -287,6 +295,12 @@ struct App {
     artists: HashMap<String, Artist>,
     searches: HashMap<String, SearchResults>,
     artist_images: HashMap<String, image::Handle>,
+    /// Home page entries (recently played contexts), maybe from the disk cache.
+    home: Vec<HomeEntry>,
+    home_fresh: bool,
+    /// Covers for home tiles, by URL, and the ones being downloaded.
+    images: HashMap<String, image::Handle>,
+    images_pending: HashSet<String>,
     search_input: String,
     menu: Option<Menu>,
     now: NowPlaying,
@@ -321,7 +335,7 @@ impl App {
             status: "Signing in…".into(),
             colors: theme::load().unwrap_or_default(),
             theme_modified: theme::modified(),
-            history: vec![View::Tracks(Source::Liked)],
+            history: vec![View::Home],
             ..Self::default()
         };
         // Show the last known library straight away; it refreshes after sign-in.
@@ -333,11 +347,13 @@ impl App {
             for (id, t) in lib.playlist_tracks {
                 app.tracks.insert(Source::Playlist(id), t);
             }
+            app.set_home(lib.home);
         }
+        let covers = app.fetch_home_images();
         let sign_in = Task::perform(Api::sign_in(cfg.client_id), |r| {
             Msg::SignedIn(r.map_err(|e| format!("{e:#}")))
         });
-        (app, sign_in)
+        (app, Task::batch([sign_in, covers]))
     }
 
     fn subscription(&self) -> Subscription<Msg> {
@@ -445,6 +461,7 @@ impl App {
                 self.set_playlists(p);
                 self.status.clear();
                 self.save_cache();
+                return self.fetch_home_images(); // playlists can fill the home grid
             }
             Msg::PlaylistsLoaded(Err(e)) => self.status = format!("Couldn't load playlists: {e}"),
             Msg::Navigate(view) => return self.navigate(view),
@@ -569,6 +586,34 @@ impl App {
                 self.artist_images.insert(id, handle);
             }
             Msg::ArtistImage(_, Err(e)) => log::warn!("artist photo: {e}"),
+            Msg::HomeLoaded(result) => {
+                self.pending.remove(&View::Home);
+                match result {
+                    Ok(entries) => {
+                        self.home_fresh = true;
+                        self.set_home(entries);
+                        self.save_cache();
+                        return self.fetch_home_images();
+                    }
+                    Err(e) => self.status = format!("Couldn't load home: {e}"),
+                }
+            }
+            Msg::ImageLoaded(url, result) => {
+                self.images_pending.remove(&url);
+                match result {
+                    Ok(h) => {
+                        self.images.insert(url, h);
+                    }
+                    Err(e) => log::warn!("cover {url}: {e}"),
+                }
+            }
+            Msg::PlayEntry(entry) => {
+                return match entry {
+                    HomeEntry::Dj => self.handle(Msg::PlayUri(DJ_URI.into())),
+                    HomeEntry::Liked => self.play_track(Source::Liked, 0),
+                    HomeEntry::Item(i) => self.handle(Msg::PlayUri(i.uri)),
+                };
+            }
             Msg::Tick => {
                 // Clients poll the position; keep it fresh while playing.
                 if let Some(h) = &self.mpris {
@@ -700,6 +745,7 @@ impl App {
             return Task::none(); // signed in yet? SignedIn calls this again.
         };
         let have = match view {
+            View::Home => self.home_fresh,
             View::Tracks(s @ (Source::Liked | Source::Playlist(_))) => self.fresh.contains(s),
             View::Tracks(Source::Album(id)) => self.albums.contains_key(id),
             View::Tracks(_) => true, // Search / ArtistLiked lists come with their pages.
@@ -711,6 +757,10 @@ impl App {
         }
         let err = |e: anyhow::Error| format!("{e:#}");
         match view.clone() {
+            View::Home => Task::perform(
+                async move { api.recent_contexts().await.map_err(err) },
+                Msg::HomeLoaded,
+            ),
             View::Tracks(Source::Album(id)) => Task::perform(
                 {
                     let id = id.clone();
@@ -748,6 +798,65 @@ impl App {
         }
     }
 
+    /// Take new home entries; their playlists become known (for page titles).
+    fn set_home(&mut self, entries: Vec<HomeEntry>) {
+        for e in &entries {
+            if let HomeEntry::Item(i) = e
+                && i.kind == HomeKind::Playlist
+            {
+                self.known_playlists.entry(i.id.clone()).or_insert_with(|| Playlist {
+                    id: i.id.clone(),
+                    name: i.name.clone(),
+                    uri: i.uri.clone(),
+                    owner: i.subtitle.strip_prefix("Playlist · ").unwrap_or_default().to_string(),
+                    image_url: i.image_url.clone(),
+                });
+            }
+        }
+        self.home = entries;
+    }
+
+    /// The home grid: DJ, Liked Songs, then recent things, topped up with
+    /// your own playlists if you haven't played much recently. Always 8.
+    fn home_grid(&self) -> Vec<HomeEntry> {
+        let mut grid = vec![HomeEntry::Dj, HomeEntry::Liked];
+        let add = |e: HomeEntry, grid: &mut Vec<HomeEntry>| {
+            if grid.len() < 8 && !grid.contains(&e) {
+                grid.push(e);
+            }
+        };
+        for e in &self.home {
+            add(e.clone(), &mut grid);
+        }
+        for p in &self.playlists {
+            add(HomeEntry::Item(playlist_item(p)), &mut grid);
+        }
+        grid
+    }
+
+    /// Download covers for everything on the home page we don't have yet.
+    fn fetch_home_images(&mut self) -> Task<Msg> {
+        let urls: Vec<String> = self
+            .home_grid()
+            .iter()
+            .chain(self.home.iter())
+            .filter_map(|e| match e {
+                HomeEntry::Item(i) => i.image_url.clone(),
+                _ => None,
+            })
+            .filter(|u| !self.images.contains_key(u))
+            .collect();
+        let mut tasks = Vec::new();
+        for url in urls {
+            if self.images_pending.insert(url.clone()) {
+                tasks.push(Task::perform(fetch_image(url.clone()), move |r| {
+                    Msg::ImageLoaded(url.clone(), r)
+                }));
+            }
+        }
+        Task::batch(tasks)
+    }
+
     fn set_playlists(&mut self, playlists: Vec<Playlist>) {
         for p in &playlists {
             self.known_playlists.insert(p.id.clone(), p.clone());
@@ -759,6 +868,7 @@ impl App {
         let mut lib = cache::Library {
             playlists: self.playlists.clone(),
             liked: self.tracks.get(&Source::Liked).cloned(),
+            home: self.home.clone(),
             ..Default::default()
         };
         for (source, tracks) in &self.tracks {
@@ -938,9 +1048,28 @@ impl App {
             },
             ..container::Style::default()
         });
-        container(container(pill).center_x(Length::Fill))
-            .padding([10, 16])
-            .into()
+        let on_home = *self.current() == View::Home;
+        let home = button(icon(&ICONS.home, 20.0, if on_home { c.fg } else { c.fg_dim }))
+            .width(44)
+            .height(44)
+            .padding(0)
+            .style(move |_, status| button::Style {
+                background: Some(
+                    match status {
+                        button::Status::Hovered => Color { a: 0.14, ..c.fg },
+                        _ => c.surface,
+                    }
+                    .into(),
+                ),
+                border: iced::Border { radius: 22.0.into(), ..Default::default() },
+                ..button::Style::default()
+            })
+            .on_press(Msg::Navigate(View::Home));
+        container(
+            container(row![home, pill].spacing(8).align_y(Alignment::Center)).center_x(Length::Fill),
+        )
+        .padding([10, 16])
+        .into()
     }
 
     fn sidebar(&self) -> Element<'_, Msg> {
@@ -1003,6 +1132,7 @@ impl App {
 
         // Title row: back, title, optional Play; subtitle below.
         let (title, subtitle, play): (String, Element<'_, Msg>, Option<String>) = match view {
+            View::Home => (greeting(), dim(String::new(), c), None),
             View::Tracks(Source::Liked) => (
                 "Liked Songs".into(),
                 dim(self.count_label(&Source::Liked), c),
@@ -1065,6 +1195,7 @@ impl App {
 
         let loading = self.pending.contains(view);
         let body: Element<'_, Msg> = match view {
+            View::Home => scrollable(self.home_body()).height(Length::Fill).into(),
             View::Tracks(source) => match self.tracks.get(source) {
                 Some(tracks) => scrollable(self.track_list(source, tracks)).height(Length::Fill).into(),
                 None if loading => dim("Loading…".into(), c),
@@ -1081,6 +1212,184 @@ impl App {
         };
 
         column![header, body].spacing(16).padding(20).width(Length::Fill).into()
+    }
+
+    fn home_body(&self) -> Element<'_, Msg> {
+        let c = &self.colors;
+        // 4×2 shortcut grid.
+        let grid = self.home_grid();
+        let mut rows = column![].spacing(8);
+        for chunk in grid.chunks(4) {
+            let mut r = row![].spacing(8);
+            for e in chunk {
+                r = r.push(self.home_tile(e));
+            }
+            rows = rows.push(r);
+        }
+        let mut col = column![rows].spacing(10);
+
+        // Recents: big covers in a sideways-scrolling row.
+        if !self.home.is_empty() {
+            let mut cards = row![].spacing(14);
+            for e in self.home.iter().take(14) {
+                cards = cards.push(self.home_card(e));
+            }
+            col = col.push(section("Recents", c)).push(
+                scrollable(cards).direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::new().width(4).scroller_width(4).spacing(6),
+                )),
+            );
+        } else if !self.home_fresh {
+            col = col.push(dim("Loading your recent listening…".into(), c));
+        }
+        col.into()
+    }
+
+    /// Where clicking a home entry goes.
+    fn entry_msg(e: &HomeEntry) -> Msg {
+        match e {
+            HomeEntry::Dj => Msg::PlayUri(DJ_URI.into()),
+            HomeEntry::Liked => Msg::Navigate(View::Tracks(Source::Liked)),
+            HomeEntry::Item(i) => Msg::Navigate(match i.kind {
+                HomeKind::Playlist => View::Tracks(Source::Playlist(i.id.clone())),
+                HomeKind::Album => View::Tracks(Source::Album(i.id.clone())),
+                HomeKind::Artist => View::Artist(i.id.clone()),
+            }),
+        }
+    }
+
+    /// Cover art for an entry: downloaded image, or an accent tile for DJ/Liked.
+    fn entry_art(&self, e: &HomeEntry, size: f32) -> Element<'_, Msg> {
+        let c = self.colors;
+        let radius = if matches!(e, HomeEntry::Item(HomeItem { kind: HomeKind::Artist, .. })) {
+            size / 2.0 // artists are round, like Spotify
+        } else {
+            6.0
+        };
+        let mark: Option<Element<'_, Msg>> = match e {
+            HomeEntry::Dj => Some(
+                svg(ICONS.dj.clone())
+                    .width(size * 0.5)
+                    .height(size * 0.5)
+                    .style(move |_, _| svg::Style { color: Some(c.on_accent) })
+                    .into(),
+            ),
+            HomeEntry::Liked => Some(
+                text("♥")
+                    .size(size * 0.38)
+                    .color(c.on_accent)
+                    .font(Font { weight: iced::font::Weight::Bold, ..Font::DEFAULT })
+                    .into(),
+            ),
+            HomeEntry::Item(_) => None,
+        };
+        if let Some(mark) = mark {
+            return container(mark)
+            .width(size)
+            .height(size)
+            .center(size)
+            .style(move |_| container::Style {
+                background: Some(c.accent.into()),
+                border: iced::Border { radius: radius.into(), ..Default::default() },
+                ..container::Style::default()
+            })
+            .into();
+        }
+        let url = match e {
+            HomeEntry::Item(i) => i.image_url.as_ref(),
+            _ => None,
+        };
+        match url.and_then(|u| self.images.get(u)) {
+            Some(h) => image(h.clone())
+                .width(size)
+                .height(size)
+                .content_fit(iced::ContentFit::Cover)
+                .border_radius(radius)
+                .into(),
+            None => container(space())
+                .width(size)
+                .height(size)
+                .style(move |_| container::Style {
+                    background: Some(Color { a: 0.08, ..c.fg }.into()),
+                    border: iced::Border { radius: radius.into(), ..Default::default() },
+                    ..container::Style::default()
+                })
+                .into(),
+        }
+    }
+
+    fn entry_name(e: &HomeEntry) -> &str {
+        match e {
+            HomeEntry::Dj => "DJ",
+            HomeEntry::Liked => "Liked Songs",
+            HomeEntry::Item(i) => &i.name,
+        }
+    }
+
+    /// A grid shortcut: small cover, bold name, ▶ on the right.
+    fn home_tile(&self, e: &HomeEntry) -> Element<'_, Msg> {
+        let c = self.colors;
+        let play = button(icon(&ICONS.play, 14.0, c.on_accent))
+            .width(30)
+            .height(30)
+            .padding(0)
+            .style(|t, st| {
+                let mut s = button::primary(t, st);
+                s.border.radius = 15.0.into();
+                s
+            })
+            .on_press(Msg::PlayEntry(e.clone()));
+        let inner = row![
+            self.entry_art(e, TILE),
+            text(Self::entry_name(e).to_string())
+                .size(14)
+                .font(Font { weight: iced::font::Weight::Bold, ..Font::DEFAULT })
+                .width(Length::Fill),
+            play,
+            space().width(4),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center);
+        button(inner)
+            .width(Length::FillPortion(1))
+            .height(TILE)
+            .padding(0)
+            .style(move |_, status| button::Style {
+                background: Some(
+                    match status {
+                        button::Status::Hovered | button::Status::Pressed => Color { a: 0.14, ..c.fg },
+                        _ => Color { a: 0.07, ..c.fg },
+                    }
+                    .into(),
+                ),
+                text_color: c.fg,
+                border: iced::Border { radius: 6.0.into(), ..Default::default() },
+                ..button::Style::default()
+            })
+            .on_press(Self::entry_msg(e))
+            .into()
+    }
+
+    /// A Recents card: big cover, name, subtitle.
+    fn home_card(&self, e: &HomeEntry) -> Element<'_, Msg> {
+        let c = &self.colors;
+        let sub = match e {
+            HomeEntry::Dj => "Your personal DJ".to_string(),
+            HomeEntry::Liked => "Playlist".to_string(),
+            HomeEntry::Item(i) => i.subtitle.clone(),
+        };
+        button(
+            column![
+                self.entry_art(e, CARD),
+                text(Self::entry_name(e).to_string()).size(14).width(CARD),
+                text(sub).size(12).color(c.fg_dim).width(CARD),
+            ]
+            .spacing(6),
+        )
+        .padding(8)
+        .style(button::text)
+        .on_press(Self::entry_msg(e))
+        .into()
     }
 
     fn count_label(&self, source: &Source) -> String {
@@ -1456,6 +1765,38 @@ async fn fetch_image(url: String) -> Result<image::Handle, String> {
     Ok(image::Handle::from_bytes(bytes))
 }
 
+/// Home grid tile height (and its cover size) and Recents card cover size.
+const TILE: f32 = 56.0;
+const CARD: f32 = 150.0;
+
+fn playlist_item(p: &Playlist) -> HomeItem {
+    HomeItem {
+        kind: HomeKind::Playlist,
+        id: p.id.clone(),
+        name: p.name.clone(),
+        subtitle: if p.owner.is_empty() { "Playlist".into() } else { format!("Playlist · {}", p.owner) },
+        uri: p.uri.clone(),
+        image_url: p.image_url.clone(),
+    }
+}
+
+/// "Good morning/afternoon/evening", from the local hour.
+fn greeting() -> String {
+    // No date crate needed: ask the C library for the local hour.
+    let hour = {
+        let now = unsafe { libc::time(std::ptr::null_mut()) };
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        unsafe { libc::localtime_r(&now, &mut tm) };
+        tm.tm_hour
+    };
+    match hour {
+        5..=11 => "Good morning",
+        12..=17 => "Good afternoon",
+        _ => "Good evening",
+    }
+    .into()
+}
+
 /// Artist page photo diameter in pixels.
 const ARTIST_PHOTO: f32 = 160.0;
 
@@ -1465,6 +1806,8 @@ const COVER: f32 = 56.0;
 /// Control icons, embedded at build time (see assets/icons/README.md to swap them).
 struct Icons {
     back: svg::Handle,
+    dj: svg::Handle,
+    home: svg::Handle,
     search: svg::Handle,
     play: svg::Handle,
     pause: svg::Handle,
@@ -1479,6 +1822,8 @@ static ICONS: LazyLock<Icons> = LazyLock::new(|| {
     let h = |bytes: &'static [u8]| svg::Handle::from_memory(bytes);
     Icons {
         back: h(include_bytes!("../assets/icons/back.svg")),
+        dj: h(include_bytes!("../assets/icons/dj.svg")),
+        home: h(include_bytes!("../assets/icons/home.svg")),
         search: h(include_bytes!("../assets/icons/search.svg")),
         play: h(include_bytes!("../assets/icons/play.svg")),
         pause: h(include_bytes!("../assets/icons/pause.svg")),

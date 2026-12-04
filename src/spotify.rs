@@ -21,6 +21,8 @@ const SCOPES: &[&str] = &[
     // Starting a playlist/album from a chosen track on the Soloist device.
     "user-read-playback-state",
     "user-modify-playback-state",
+    // Home page: "Jump back in" and recents.
+    "user-read-recently-played",
 ];
 const API: &str = "https://api.spotify.com/v1";
 
@@ -66,6 +68,8 @@ pub struct Playlist {
     pub uri: String,
     #[serde(default)]
     pub owner: String,
+    #[serde(default)]
+    pub image_url: Option<String>,
 }
 
 /// A link to an album or artist (id + display name).
@@ -98,6 +102,34 @@ pub struct AlbumSummary {
     /// "album", "single" or "compilation".
     pub kind: String,
     pub year: String,
+    #[serde(default)]
+    pub image_url: Option<String>,
+}
+
+/// Something on the home page.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum HomeEntry {
+    Dj,
+    Liked,
+    Item(HomeItem),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HomeItem {
+    pub kind: HomeKind,
+    pub id: String,
+    pub name: String,
+    /// "Playlist · owner", "Album · artists", "Artist".
+    pub subtitle: String,
+    pub uri: String,
+    pub image_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum HomeKind {
+    Playlist,
+    Album,
+    Artist,
 }
 
 #[derive(Debug, Clone)]
@@ -242,13 +274,7 @@ impl Api {
             Vec::new()
         });
         // Images come largest first (640, 320, 160); 320 is plenty for a round photo.
-        let images = a["images"].as_array().cloned().unwrap_or_default();
-        let image_url = images
-            .iter()
-            .find(|i| i["width"].as_u64().is_some_and(|w| (160..=320).contains(&w)))
-            .or(images.first())
-            .and_then(|i| i["url"].as_str())
-            .map(str::to_string);
+        let image_url = pick_image(&a["images"], 160);
         Ok(Artist {
             id: id.to_string(),
             uri: a["uri"].as_str().unwrap_or_default().to_string(),
@@ -287,6 +313,82 @@ impl Api {
         }
         found.truncate(10);
         Ok(found)
+    }
+
+    /// Recently played playlists/albums/artists, newest first, without repeats.
+    /// Songs played from Liked Songs come back as `Liked`, DJ as `Dj`.
+    pub async fn recent_contexts(&self) -> Result<Vec<HomeEntry>> {
+        let r = self.get(&format!("{API}/me/player/recently-played?limit=50")).await?;
+        let mut uris: Vec<String> = Vec::new();
+        for item in r["items"].as_array().into_iter().flatten() {
+            let ctx = &item["context"];
+            let uri = match ctx["type"].as_str() {
+                Some("collection") => "liked".to_string(),
+                Some("playlist" | "album" | "artist") => match ctx["uri"].as_str() {
+                    Some(u) => u.to_string(),
+                    None => continue,
+                },
+                _ => continue, // played without a context (e.g. a queued song)
+            };
+            if !uris.contains(&uri) {
+                uris.push(uri);
+            }
+        }
+        // Look each one up in parallel; Spotify blocks the batch endpoints (403).
+        let lookups = uris.iter().take(16).map(|uri| self.home_entry(uri));
+        Ok(futures_util::future::join_all(lookups).await.into_iter().flatten().collect())
+    }
+
+    async fn home_entry(&self, uri: &str) -> Option<HomeEntry> {
+        if uri == "liked" {
+            return Some(HomeEntry::Liked);
+        }
+        if uri == DJ_URI {
+            return Some(HomeEntry::Dj);
+        }
+        let mut parts = uri.splitn(3, ':').skip(1);
+        let (kind, id) = (parts.next()?, parts.next()?);
+        let item = match kind {
+            "playlist" => {
+                let p = self
+                    .get(&format!("{API}/playlists/{id}?fields=name,uri,owner(display_name),images"))
+                    .await
+                    .ok()?;
+                let owner = p["owner"]["display_name"].as_str().unwrap_or_default();
+                HomeItem {
+                    kind: HomeKind::Playlist,
+                    id: id.to_string(),
+                    name: p["name"].as_str()?.to_string(),
+                    subtitle: if owner.is_empty() { "Playlist".into() } else { format!("Playlist · {owner}") },
+                    uri: uri.to_string(),
+                    image_url: pick_image(&p["images"], 150),
+                }
+            }
+            "album" => {
+                let a = self.get(&format!("{API}/albums/{id}")).await.ok()?;
+                HomeItem {
+                    kind: HomeKind::Album,
+                    id: id.to_string(),
+                    name: a["name"].as_str()?.to_string(),
+                    subtitle: format!("Album · {}", join_names(&parse_refs(&a["artists"]))),
+                    uri: uri.to_string(),
+                    image_url: pick_image(&a["images"], 150),
+                }
+            }
+            "artist" => {
+                let a = self.get(&format!("{API}/artists/{id}")).await.ok()?;
+                HomeItem {
+                    kind: HomeKind::Artist,
+                    id: id.to_string(),
+                    name: a["name"].as_str()?.to_string(),
+                    subtitle: "Artist".into(),
+                    uri: uri.to_string(),
+                    image_url: pick_image(&a["images"], 150),
+                }
+            }
+            _ => return None,
+        };
+        Some(HomeEntry::Item(item))
     }
 
     /// Search songs, albums, artists and playlists (Spotify allows 10 of each).
@@ -406,6 +508,21 @@ fn parse_refs(v: &Value) -> Vec<Ref> {
         .unwrap_or_default()
 }
 
+/// DJ's playlist URI (the Web API can't look it up, but Soloist plays it).
+pub const DJ_URI: &str = "spotify:playlist:37i9dQZF1EYkqdzj48dyYq";
+
+/// The smallest image at least `min` px wide; Spotify lists largest first and
+/// sometimes gives one image with no size (playlist mosaics).
+fn pick_image(images: &Value, min: u64) -> Option<String> {
+    let list = images.as_array()?;
+    list.iter()
+        .filter(|i| i["width"].as_u64().is_some_and(|w| w >= min))
+        .min_by_key(|i| i["width"].as_u64())
+        .or(list.first())
+        .and_then(|i| i["url"].as_str())
+        .map(str::to_string)
+}
+
 /// "Money For Nothing (Single Edit) - 2022 Remaster" -> "money for nothing",
 /// so versions of the same song count once.
 fn base_title(name: &str) -> String {
@@ -425,6 +542,7 @@ fn parse_album(a: &Value) -> Option<AlbumSummary> {
         artists: join_names(&parse_refs(&a["artists"])),
         kind: a["album_type"].as_str().unwrap_or("album").to_string(),
         year: a["release_date"].as_str().unwrap_or_default().chars().take(4).collect(),
+        image_url: pick_image(&a["images"], 150),
     })
 }
 
@@ -434,6 +552,7 @@ fn parse_playlist(p: &Value) -> Option<Playlist> {
         name: p["name"].as_str().unwrap_or("Untitled").to_string(),
         uri: p["uri"].as_str()?.to_string(),
         owner: p["owner"]["display_name"].as_str().unwrap_or_default().to_string(),
+        image_url: pick_image(&p["images"], 150),
     })
 }
 

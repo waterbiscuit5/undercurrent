@@ -5,7 +5,7 @@ use std::{collections::HashMap, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::spotify::{Playlist, Track};
+use crate::spotify::{HomeEntry, Playlist, Track};
 
 /// Bump when the format changes incompatibly; older caches are then ignored.
 const VERSION: u32 = 1;
@@ -18,6 +18,9 @@ pub struct Library {
     pub liked: Option<Vec<Track>>,
     /// Track lists of playlists you've opened, by playlist id.
     pub playlist_tracks: HashMap<String, Vec<Track>>,
+    /// Home page entries (recently played), so Home shows instantly too.
+    #[serde(default)]
+    pub home: Vec<HomeEntry>,
 }
 
 fn path() -> Option<PathBuf> {
