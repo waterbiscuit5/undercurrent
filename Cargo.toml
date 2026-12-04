@@ -9,6 +9,7 @@ dirs = "7.0.0"
 env_logger = "0.11.12"
 futures-util = "0.3.34"
 iced = { version = "0.14", features = ["tokio", "image", "svg"] }
+libc = "0.2.191"
 librespot-oauth = "0.8"
 log = "0.4.35"
 mpris-server = { version = "0.11", features = ["tokio"] }

@@ -39,7 +39,7 @@ Nice to have
   transfer playback (scopes already granted). Catch: when playing elsewhere, Soloist isn't playing, so the
   player bar has to follow the Web API's player state instead of Soloist's events
 
-Home page (planned 2026-12-04, from an API probe)
+Home page: [x] built 2026-12-04 (greeting, 4×2 shortcut grid, Recents row, home button, cached)
 - Sections the user wants: your playlists, "Jump back in" (recent playlists/albums, from the
   `context` of recently played items), DJ (big button), recently played songs
 - Layout (modelled on the real Spotify home, minus what the API blocks):

@@ -4177,6 +4177,7 @@ dependencies = [
  "env_logger",
  "futures-util",
  "iced",
+ "libc",
  "librespot-oauth",
  "log",
  "mpris-server",
