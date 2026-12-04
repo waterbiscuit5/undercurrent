@@ -18,6 +18,9 @@ const SCOPES: &[&str] = &[
     "user-library-read",
     "playlist-read-private",
     "playlist-read-collaborative",
+    // Starting a playlist/album from a chosen track on the Soloist device.
+    "user-read-playback-state",
+    "user-modify-playback-state",
 ];
 const API: &str = "https://api.spotify.com/v1";
 
@@ -25,6 +28,8 @@ const API: &str = "https://api.spotify.com/v1";
 pub struct Config {
     pub client_id: String,
     pub soloist_ws: Option<String>,
+    /// Soloist's Spotify Connect name (default "Rustify").
+    pub device_name: Option<String>,
 }
 
 pub fn load_config() -> Result<Config> {
@@ -43,6 +48,9 @@ pub fn load_config() -> Result<Config> {
 #[derive(Serialize, Deserialize)]
 struct SavedToken {
     refresh_token: String,
+    /// Scopes this login was granted; if we now need more, sign in again.
+    #[serde(default)]
+    scopes: Vec<String>,
 }
 
 fn token_path() -> Result<PathBuf> {
@@ -160,6 +168,49 @@ impl Api {
     }
 }
 
+/// What to start playing through the Web API.
+#[derive(Debug, Clone)]
+pub enum PlayRequest {
+    /// A playlist or album, starting at the given track.
+    Context { context_uri: String, start_uri: String },
+    /// A plain list of tracks (used for Liked Songs, which has no context URI).
+    Tracks(Vec<String>),
+}
+
+impl Api {
+    /// Find the Soloist device by its Connect name.
+    async fn device_id(&self, name: &str) -> Result<String> {
+        let devices = self.get(&format!("{API}/me/player/devices")).await?;
+        devices["devices"]
+            .as_array()
+            .and_then(|d| d.iter().find(|d| d["name"].as_str() == Some(name)))
+            .and_then(|d| d["id"].as_str())
+            .map(str::to_string)
+            .with_context(|| format!("Spotify doesn't list a device called \"{name}\"; is Soloist logged in?"))
+    }
+
+    /// Start playback on the named device.
+    pub async fn play_on(&self, device: &str, req: PlayRequest) -> Result<()> {
+        let id = self.device_id(device).await?;
+        let body = match req {
+            PlayRequest::Context { context_uri, start_uri } => serde_json::json!({
+                "context_uri": context_uri,
+                "offset": { "uri": start_uri },
+            }),
+            PlayRequest::Tracks(uris) => serde_json::json!({ "uris": uris }),
+        };
+        let token = self.access_token().await?;
+        self.http
+            .put(format!("{API}/me/player/play?device_id={id}"))
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+}
+
 fn parse_track(t: &Value) -> Option<Track> {
     // Skip local files and podcast episodes; Soloist plays Spotify tracks.
     if t["type"].as_str() != Some("track") {
@@ -192,6 +243,9 @@ async fn fetch_token(client_id: &str) -> Result<Token> {
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok());
 
+    // A login from an older Rustify may lack scopes we need now.
+    let saved = saved.filter(|s| SCOPES.iter().all(|w| s.scopes.iter().any(|h| h == w)));
+
     let token = match saved {
         Some(s) => match client.refresh_token_async(&s.refresh_token).await {
             Ok(t) => t,
@@ -210,6 +264,7 @@ async fn fetch_token(client_id: &str) -> Result<Token> {
             &path,
             serde_json::to_string(&SavedToken {
                 refresh_token: token.refresh_token.clone(),
+                scopes: SCOPES.iter().map(|s| s.to_string()).collect(),
             })?,
         )?;
         use std::os::unix::fs::PermissionsExt;

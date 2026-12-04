@@ -5,9 +5,10 @@
   - Audio: Spotify Soloist (official headless player), systemd user service `soloist.service`, WebSocket API on 127.0.0.1:24879
   - librespot was dropped: Spotify refuses its audio keys for this account (librespot issue #1649)
 - [x] Step 2: iced window: sidebar (Liked Songs + playlists), track list, click to play
-- [ ] Step 2b: player bar (pause/skip/progress, live via a persistent Soloist connection); clicking a track should continue through the playlist; album art
-- [ ] Step 3: Noctalia-ish theme
-- [ ] Step 4: MPRIS so the desktop widget sees it (Soloist itself has no MPRIS)
+- [x] Step 2b: player bar (pause/skip/progress, live via a persistent Soloist connection); clicking a track should continue through the playlist; album art
+- [ ] Step 3: Noctalia-ish theme; replace the font-character control symbols (⏮ ⏸ ⏭) with real SVG icons (pause currently sits slightly off-centre)
+- [ ] Step 4: system media integration (MPRIS): keyboard media keys + headphone buttons (play/pause/skip), now playing in the top bar and the desktop Spotify widget. Soloist doesn't register as a media player itself, so Rustify has to
+  - Undecided: a small background part so media keys work with the window closed. Probably unneeded, since Rustify will live in the Hyprland scratchpad (always running, just hidden)
 
 ## Later
 - Search

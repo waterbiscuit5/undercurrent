@@ -1,19 +1,24 @@
 //! Rustify: a lightweight Spotify interface.
 //!
 //! Audio comes from Spotify Soloist (official headless player, running as a
-//! systemd user service). Rustify reads your library through the Web API and
-//! tells Soloist what to play.
+//! systemd user service). Rustify reads your library through the Web API,
+//! keeps a live connection to Soloist for the player bar, and tells it what to play.
 
 mod soloist;
 mod spotify;
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use iced::{
-    Alignment, Element, Font, Length, Task, Theme,
-    widget::{button, column, container, row, rule, scrollable, space, text},
+    Alignment, Element, Font, Length, Subscription, Task, Theme,
+    widget::{button, column, container, image, row, rule, scrollable, slider, space, text},
 };
-use spotify::{Api, Playlist, Track};
+use serde_json::Value;
+use soloist::Remote;
+use spotify::{Api, PlayRequest, Playlist, Track};
 
 fn main() -> iced::Result {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("rustify=info"))
@@ -22,7 +27,8 @@ fn main() -> iced::Result {
     iced::application(App::boot, App::update, App::view)
         .title("Rustify")
         .theme(|_: &App| Theme::TokyoNight)
-        .window_size((1100.0, 700.0))
+        .subscription(App::subscription)
+        .window_size((1100.0, 720.0))
         .run()
 }
 
@@ -39,19 +45,139 @@ enum Msg {
     PlaylistsLoaded(Result<Vec<Playlist>, String>),
     Select(Source),
     TracksLoaded(Source, Result<Vec<Track>, String>),
-    Play(String, String), // uri, label for the status line
-    Played(String, Result<(), String>),
+    /// Clicked a track: play it and carry on through its list.
+    PlayTrack(Source, usize),
+    /// Web API couldn't start it in context; fall back to just this track.
+    PlayTrackFailed(String, String), // track uri, error
+    PlayUri(String),
+    Soloist(soloist::Event),
+    CoverLoaded(String, Result<image::Handle, String>),
+    Tick,
+    TogglePlay,
+    Next,
+    Prev,
+    ToggleShuffle,
+    CycleRepeat,
+    SeekDrag(f64),
+    SeekRelease,
+    VolumeDrag(f64),
+    VolumeRelease,
+}
+
+/// What Soloist says is playing.
+#[derive(Default)]
+struct NowPlaying {
+    uri: String,
+    title: String,
+    artists: String,
+    duration_ms: u64,
+    cover_url: Option<String>,
+    playing: bool,
+    position_ms: u64,
+    /// When `position_ms` was measured (Unix ms), to extrapolate between updates.
+    position_at: u64,
+    speed: f64,
+    volume: u8,
+    shuffle: bool,
+    /// "off", "context" or "track".
+    repeat: String,
+    can_prev: bool,
+    can_next: bool,
+}
+
+impl NowPlaying {
+    /// Soloist sends full snapshots and small per-field updates; take whatever
+    /// fields this message has.
+    fn apply(&mut self, ev: &Value) {
+        if let Some(item) = ev.get("item") {
+            if item.is_object() {
+                let deco = &item["decorations"];
+                self.uri = item["uri"].as_str().unwrap_or_default().to_string();
+                self.title = deco["identity"]["name"].as_str().unwrap_or_default().to_string();
+                self.artists = deco["creators"]
+                    .as_array()
+                    .or_else(|| item["creators"].as_array())
+                    .map(|c| {
+                        c.iter()
+                            .filter_map(|a| a["entity"]["decorations"]["identity"]["name"].as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                self.duration_ms = deco["playback"]["duration_ms"]
+                    .as_u64()
+                    .or_else(|| item["playback"]["duration_ms"].as_u64())
+                    .unwrap_or(0);
+                self.cover_url = deco["visual_identity"]["cover"].as_array().and_then(|c| {
+                    c.iter()
+                        .find(|i| i["size"] == "default")
+                        .or_else(|| c.first())
+                        .and_then(|i| i["url"].as_str())
+                        .map(str::to_string)
+                });
+            } else {
+                *self = Self { volume: self.volume, ..Self::default() };
+            }
+        }
+        if let Some(status) = ev["status"].as_str() {
+            self.playing = status == "playing";
+        }
+        if let Some(pos) = ev.get("position").filter(|p| p.is_object()) {
+            self.position_ms = pos["position_ms"].as_u64().unwrap_or(0);
+            self.position_at = pos["timestamp_ms"].as_u64().unwrap_or_else(now_ms);
+            self.speed = pos["speed"].as_f64().unwrap_or(1.0);
+        }
+        if let Some(v) = ev["volume"].as_u64() {
+            self.volume = v.min(100) as u8;
+        }
+        if let Some(s) = ev["options"]["shuffle"].as_bool() {
+            self.shuffle = s;
+        }
+        if let Some(r) = ev["options"]["repeat"].as_str() {
+            self.repeat = r.to_string();
+        }
+        if let Some(actions) = ev.get("available_actions").and_then(Value::as_object) {
+            self.can_prev = actions.contains_key("skip_prev");
+            self.can_next = actions.contains_key("skip_next");
+        }
+    }
+
+    fn current_position(&self) -> u64 {
+        if !self.playing {
+            return self.position_ms;
+        }
+        let elapsed = now_ms().saturating_sub(self.position_at) as f64 * self.speed;
+        (self.position_ms + elapsed as u64).min(self.duration_ms)
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn fmt_time(ms: u64) -> String {
+    let s = ms / 1000;
+    format!("{}:{:02}", s / 60, s % 60)
 }
 
 #[derive(Default)]
 struct App {
     api: Option<Api>,
     ws_url: String,
+    device_name: String,
+    remote: Option<Remote>,
     playlists: Vec<Playlist>,
     selected: Option<Source>,
     /// Track lists already fetched, so switching back is instant.
     tracks: HashMap<Source, Vec<Track>>,
     loading: bool,
+    now: NowPlaying,
+    cover: Option<(String, image::Handle)>,
+    /// Slider positions while being dragged (sent to Soloist on release).
+    seek_drag: Option<f64>,
+    volume_drag: Option<f64>,
     status: String,
 }
 
@@ -73,6 +199,7 @@ impl App {
             ws_url: cfg
                 .soloist_ws
                 .unwrap_or_else(|| soloist::DEFAULT_WS.to_string()),
+            device_name: cfg.device_name.unwrap_or_else(|| "Rustify".to_string()),
             status: "Signing in…".into(),
             ..Self::default()
         };
@@ -80,6 +207,15 @@ impl App {
             Msg::SignedIn(r.map_err(|e| format!("{e:#}")))
         });
         (app, sign_in)
+    }
+
+    fn subscription(&self) -> Subscription<Msg> {
+        let mut subs = vec![soloist::subscription(self.ws_url.clone()).map(Msg::Soloist)];
+        if self.now.playing {
+            // Redraw a few times a second so the progress bar moves.
+            subs.push(iced::time::every(Duration::from_millis(250)).map(|_| Msg::Tick));
+        }
+        Subscription::batch(subs)
     }
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
@@ -91,22 +227,15 @@ impl App {
                     async move { api.playlists().await.map_err(|e| format!("{e:#}")) },
                     Msg::PlaylistsLoaded,
                 );
-                Task::batch([playlists, self.select(Source::Liked)])
+                return Task::batch([playlists, self.select(Source::Liked)]);
             }
-            Msg::SignedIn(Err(e)) => {
-                self.status = format!("Sign-in failed: {e}");
-                Task::none()
-            }
+            Msg::SignedIn(Err(e)) => self.status = format!("Sign-in failed: {e}"),
             Msg::PlaylistsLoaded(Ok(p)) => {
                 self.playlists = p;
                 self.status.clear();
-                Task::none()
             }
-            Msg::PlaylistsLoaded(Err(e)) => {
-                self.status = format!("Couldn't load playlists: {e}");
-                Task::none()
-            }
-            Msg::Select(source) => self.select(source),
+            Msg::PlaylistsLoaded(Err(e)) => self.status = format!("Couldn't load playlists: {e}"),
+            Msg::Select(source) => return self.select(source),
             Msg::TracksLoaded(source, result) => {
                 if self.selected.as_ref() == Some(&source) {
                     self.loading = false;
@@ -117,25 +246,113 @@ impl App {
                     }
                     Err(e) => self.status = format!("Couldn't load tracks: {e}"),
                 }
-                Task::none()
             }
-            Msg::Play(uri, label) => {
-                self.status = format!("Starting {label}…");
-                let ws = self.ws_url.clone();
-                Task::perform(
-                    async move { soloist::play(&ws, &uri).await.map_err(|e| format!("{e:#}")) },
-                    move |r| Msg::Played(label.clone(), r),
-                )
+            Msg::PlayTrack(source, index) => return self.play_track(source, index),
+            Msg::PlayTrackFailed(uri, e) => {
+                log::warn!("Web API play failed: {e}");
+                self.status = format!("Couldn't start the playlist from there ({e}), playing just the song");
+                if let Some(r) = &self.remote {
+                    r.play_uri(&uri);
+                }
             }
-            Msg::Played(label, Ok(())) => {
-                self.status = format!("▶ {label}");
-                Task::none()
+            Msg::PlayUri(uri) => match &self.remote {
+                Some(r) => r.play_uri(&uri),
+                None => self.status = "Not connected to Soloist".into(),
+            },
+            Msg::Soloist(ev) => return self.on_soloist(ev),
+            Msg::CoverLoaded(url, Ok(handle)) => {
+                if self.now.cover_url.as_deref() == Some(url.as_str()) {
+                    self.cover = Some((url, handle));
+                }
             }
-            Msg::Played(_, Err(e)) => {
-                self.status = format!("Couldn't play: {e}");
-                Task::none()
+            Msg::CoverLoaded(_, Err(e)) => log::warn!("cover art: {e}"),
+            Msg::Tick => {}
+            Msg::TogglePlay => {
+                if let Some(r) = &self.remote {
+                    if self.now.playing { r.pause() } else { r.resume() }
+                }
+            }
+            Msg::Next => {
+                if let Some(r) = &self.remote {
+                    r.next();
+                }
+            }
+            Msg::Prev => {
+                if let Some(r) = &self.remote {
+                    r.prev();
+                }
+            }
+            Msg::ToggleShuffle => {
+                if let Some(r) = &self.remote {
+                    r.set_shuffle(!self.now.shuffle);
+                }
+            }
+            Msg::CycleRepeat => {
+                if let Some(r) = &self.remote {
+                    // off -> whole playlist -> this song -> off
+                    let next = match self.now.repeat.as_str() {
+                        "off" | "" => "context",
+                        "context" => "track",
+                        _ => "off",
+                    };
+                    r.set_repeat(next);
+                }
+            }
+            Msg::SeekDrag(v) => self.seek_drag = Some(v),
+            Msg::SeekRelease => {
+                if let (Some(v), Some(r)) = (self.seek_drag.take(), &self.remote) {
+                    r.seek(v as u64);
+                    // Move the bar now rather than waiting for Soloist's echo.
+                    self.now.position_ms = v as u64;
+                    self.now.position_at = now_ms();
+                }
+            }
+            Msg::VolumeDrag(v) => self.volume_drag = Some(v),
+            Msg::VolumeRelease => {
+                if let (Some(v), Some(r)) = (self.volume_drag.take(), &self.remote) {
+                    r.set_volume(v as u8);
+                    self.now.volume = v as u8;
+                }
             }
         }
+        Task::none()
+    }
+
+    fn on_soloist(&mut self, ev: soloist::Event) -> Task<Msg> {
+        match ev {
+            soloist::Event::Connected(remote) => {
+                self.remote = Some(remote);
+                if self.status.starts_with("Not connected") || self.status.starts_with("Soloist:") {
+                    self.status.clear();
+                }
+            }
+            soloist::Event::Disconnected(reason) => {
+                self.remote = None;
+                self.now.playing = false;
+                self.status = format!("Not connected to Soloist: {reason}");
+            }
+            soloist::Event::Message(v) => {
+                match v["type"].as_str() {
+                    Some("error") => {
+                        self.status = format!("Soloist: {}", v["message"].as_str().unwrap_or("error"));
+                    }
+                    Some("auth_state") if v["logged_in"] == false => {
+                        self.status =
+                            "Soloist isn't logged in; pick \"Rustify\" once from the Spotify app".into();
+                    }
+                    _ => self.now.apply(&v),
+                }
+                // New song: fetch its cover if we don't have it.
+                if let Some(url) = self.now.cover_url.clone()
+                    && self.cover.as_ref().map(|(u, _)| u) != Some(&url)
+                {
+                    return Task::perform(fetch_image(url.clone()), move |r| {
+                        Msg::CoverLoaded(url.clone(), r)
+                    });
+                }
+            }
+        }
+        Task::none()
     }
 
     /// Show a source, fetching its tracks unless we already have them.
@@ -164,10 +381,47 @@ impl App {
         )
     }
 
+    /// Play a clicked track and keep going through its playlist (or Liked Songs).
+    fn play_track(&mut self, source: Source, index: usize) -> Task<Msg> {
+        let Some(tracks) = self.tracks.get(&source) else {
+            return Task::none();
+        };
+        let Some(track) = tracks.get(index) else {
+            return Task::none();
+        };
+        let track_uri = track.uri.clone();
+        let req = match &source {
+            Source::Playlist(id) => match self.playlists.iter().find(|p| &p.id == id) {
+                Some(p) => PlayRequest::Context {
+                    context_uri: p.uri.clone(),
+                    start_uri: track_uri.clone(),
+                },
+                None => PlayRequest::Tracks(vec![track_uri.clone()]),
+            },
+            // Liked Songs has no context URI; hand over the next 100 tracks.
+            Source::Liked => {
+                PlayRequest::Tracks(tracks.iter().skip(index).take(100).map(|t| t.uri.clone()).collect())
+            }
+        };
+        let (Some(api), device) = (self.api.clone(), self.device_name.clone()) else {
+            return Task::none();
+        };
+        Task::perform(
+            async move { api.play_on(&device, req).await.map_err(|e| format!("{e:#}")) },
+            move |r| match r {
+                Ok(()) => Msg::Tick,
+                Err(e) => Msg::PlayTrackFailed(track_uri.clone(), e),
+            },
+        )
+    }
+
     fn view(&self) -> Element<'_, Msg> {
         let body = row![self.sidebar(), rule::vertical(1), self.track_list()].height(Length::Fill);
-        let status_bar = container(text(&self.status).size(13)).padding([6, 12]);
-        column![body, rule::horizontal(1), status_bar].into()
+        let mut layout = column![body];
+        if !self.status.is_empty() {
+            layout = layout.push(container(text(&self.status).size(12)).padding([4, 12]));
+        }
+        layout.push(rule::horizontal(1)).push(self.player_bar()).into()
     }
 
     fn sidebar(&self) -> Element<'_, Msg> {
@@ -210,7 +464,7 @@ impl App {
             }
         };
 
-        let mut header = row![text(title.clone()).size(26).font(Font {
+        let mut header = row![text(title).size(26).font(Font {
             weight: iced::font::Weight::Bold,
             ..Font::DEFAULT
         })]
@@ -221,7 +475,7 @@ impl App {
                 button(text("▶  Play").size(14))
                     .padding([6, 16])
                     .style(button::primary)
-                    .on_press(Msg::Play(uri, title)),
+                    .on_press(Msg::PlayUri(uri)),
             );
         }
 
@@ -230,7 +484,8 @@ impl App {
         } else if let Some(tracks) = self.tracks.get(source) {
             let mut list = column![].spacing(1);
             for (i, t) in tracks.iter().enumerate() {
-                list = list.push(track_row(i + 1, t));
+                let current = t.uri == self.now.uri;
+                list = list.push(track_row(i, t, current, source.clone()));
             }
             scrollable(list).height(Length::Fill).into()
         } else {
@@ -243,14 +498,99 @@ impl App {
             .width(Length::Fill)
             .into()
     }
+
+    fn player_bar(&self) -> Element<'_, Msg> {
+        let now = &self.now;
+        let connected = self.remote.is_some();
+        let has_track = !now.uri.is_empty();
+
+        // Left: cover + title/artist.
+        let cover: Element<'_, Msg> = match &self.cover {
+            Some((url, handle)) if now.cover_url.as_ref() == Some(url) => {
+                image(handle.clone()).width(56).height(56).into()
+            }
+            _ => container(text("")).width(56).height(56).into(),
+        };
+        let info = column![
+            text(if has_track { now.title.as_str() } else { "Nothing playing" }).size(14),
+            text(&now.artists).size(12),
+        ]
+        .spacing(2)
+        .width(Length::Fill);
+        let left = row![cover, info].spacing(12).align_y(Alignment::Center).width(300);
+
+        // Centre: controls + progress.
+        let ctl = |label: &'static str, msg: Option<Msg>| {
+            button(text(label).size(16)).padding([4, 10]).style(button::text).on_press_maybe(msg)
+        };
+        let enabled = |m: Msg, ok: bool| (connected && ok).then_some(m);
+        // Shuffle and Repeat flank the controls at the same width, so
+        // play/pause sits dead centre above the progress bar.
+        let side = |label: &'static str, on: bool, msg: Option<Msg>| {
+            button(text(label).size(12).center().width(Length::Fill))
+                .width(76)
+                .padding([4, 0])
+                .style(if on { button::primary } else { button::text })
+                .on_press_maybe(msg)
+        };
+        let repeat_label = if now.repeat == "track" { "Repeat 1" } else { "Repeat" };
+        let controls = row![
+            side("Shuffle", now.shuffle, enabled(Msg::ToggleShuffle, has_track)),
+            ctl("⏮", enabled(Msg::Prev, now.can_prev)),
+            button(text(if now.playing { "⏸" } else { "▶" }).size(18))
+                .padding([4, 14])
+                .style(button::primary)
+                .on_press_maybe(enabled(Msg::TogglePlay, has_track)),
+            ctl("⏭", enabled(Msg::Next, now.can_next)),
+            side(repeat_label, now.repeat != "off", enabled(Msg::CycleRepeat, has_track)),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        let duration = now.duration_ms.max(1) as f64;
+        let position = self.seek_drag.unwrap_or(now.current_position() as f64);
+        let progress = row![
+            text(fmt_time(position as u64)).size(11),
+            slider(0.0..=duration, position, Msg::SeekDrag)
+                .on_release(Msg::SeekRelease)
+                .width(Length::Fill),
+            text(fmt_time(now.duration_ms)).size(11),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+        let centre = column![controls, progress]
+            .spacing(4)
+            .align_x(Alignment::Center)
+            .width(Length::Fill)
+            .max_width(560);
+
+        // Right: volume.
+        let volume = self.volume_drag.unwrap_or(now.volume as f64);
+        let right = row![
+            text("Vol").size(12),
+            slider(0.0..=100.0, volume, Msg::VolumeDrag)
+                .on_release(Msg::VolumeRelease)
+                .width(110),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        let right = container(right).width(300).align_right(Length::Fill);
+
+        container(
+            row![left, container(centre).center_x(Length::Fill), right]
+                .spacing(16)
+                .align_y(Alignment::Center),
+        )
+        .padding([10, 16])
+        .into()
+    }
 }
 
-fn track_row(n: usize, t: &Track) -> Element<'_, Msg> {
-    let secs = t.duration_ms / 1000;
+fn track_row(index: usize, t: &Track, current: bool, source: Source) -> Element<'_, Msg> {
     let line = row![
-        text(n.to_string()).size(13).width(36),
+        text((index + 1).to_string()).size(13).width(36),
         column![text(&t.name).size(14), text(&t.artists).size(12)].width(Length::Fill),
-        text(format!("{}:{:02}", secs / 60, secs % 60)).size(13),
+        text(fmt_time(t.duration_ms)).size(13),
     ]
     .spacing(12)
     .align_y(Alignment::Center);
@@ -258,10 +598,18 @@ fn track_row(n: usize, t: &Track) -> Element<'_, Msg> {
     button(line)
         .width(Length::Fill)
         .padding([6, 12])
-        .style(button::text)
-        .on_press(Msg::Play(
-            t.uri.clone(),
-            format!("{} – {}", t.name, t.artists),
-        ))
+        .style(if current { button::secondary } else { button::text })
+        .on_press(Msg::PlayTrack(source, index))
         .into()
+}
+
+async fn fetch_image(url: String) -> Result<image::Handle, String> {
+    let bytes = reqwest::get(&url)
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| e.to_string())?
+        .bytes()
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(image::Handle::from_bytes(bytes))
 }
