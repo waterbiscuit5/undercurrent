@@ -31,6 +31,12 @@ pub struct Library {
     /// Albums saved to your library.
     #[serde(default)]
     pub albums: Vec<AlbumSummary>,
+    /// "Latest from your artists" and when it was fetched (Unix ms); it takes
+    /// ~10 requests, so it's refreshed at most every 12 hours.
+    #[serde(default)]
+    pub latest: Vec<AlbumSummary>,
+    #[serde(default)]
+    pub latest_at: u64,
 }
 
 fn path() -> Option<PathBuf> {
