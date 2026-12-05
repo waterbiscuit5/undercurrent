@@ -31,8 +31,7 @@ Library actions
 - [x] Right-click menu on songs: play, add to queue, go to album/artist, copy link (add to playlist: not yet)
 
 Ideas not started
-- Covers on rows in song lists (like Spotify)
-- Arrow-key seeking, forward button / mouse back button
+- Mouse back button
 
 Nice to have
 - [x] Keyboard shortcuts: Space play/pause, Ctrl+F search, Alt+← back (arrow-key seeking not done)
@@ -71,6 +70,7 @@ Caveats
   Playback of these still works through Soloist if we know the URI (that's how DJ works).
 
 Skipped for now
+- Arrow-key seeking (user doesn't want it, 2026-12-05)
 - Lyrics (rarely used; would need an unofficial source)
 
 ## Maybe: publish on GitHub
