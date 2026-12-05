@@ -79,6 +79,18 @@ Skipped for now
 ## Publish (user wants to, maybe soon; decided 2026-12-05)
 Order: name (later, not urgent) → in-app setup screen → Soloist handling → packages → history cleanup.
 
+First release (user aims for 2026-12-05 evening): Linux, build from source. Checklist:
+- [ ] Pick a name; rename crate, window app_id, launcher, config/cache folders
+- [ ] Rewrite all commits' author email to the GitHub no-reply address BEFORE the first push
+- [ ] README: what it is + screenshot, Premium needed, own Spotify dev app/Client ID (redirect
+      http://127.0.0.1:8888/callback), Soloist + API key (link the official downloads page, 90-day expiry),
+      running Soloist (systemd unit example), config.toml, cargo build, "unofficial, not affiliated with Spotify"
+- [ ] LICENSE: MIT (user agreed 2026-12-05); copyright line: real name or GitHub username (user to choose)
+- [ ] Cargo.toml description
+- [ ] Test ♥, + and Add to playlist once
+- [ ] Skim ROADMAP.md for personal notes (school Wi-Fi, laptop details) before it goes public
+- Later: read Spotify Developer Terms/Policy before announcing it anywhere
+
 - Setup screen (wanted): first-run onboarding instead of hand-writing config.toml. Steps: Premium check,
   create your own Spotify developer app + paste Client ID (redirect URI shown to copy), Soloist API key,
   get Soloist, sign in. Re-shown when something is missing (no Soloist, expired build, bad key)
