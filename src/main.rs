@@ -306,6 +306,7 @@ fn fmt_time(ms: u64) -> String {
 #[derive(Default)]
 struct App {
     api: Option<Api>,
+    client_id: String,
     ws_url: String,
     device_name: String,
     remote: Option<Remote>,
@@ -345,11 +346,16 @@ struct App {
     hide_panel: bool,
     /// Library sidebar shrunk to a column of covers.
     library_collapsed: bool,
+    /// Page (and its song count) whose row thumbnails were last requested.
+    thumbs_for: Option<(View, usize)>,
     /// Albums saved to your library (sidebar).
     saved_albums: Vec<AlbumSummary>,
     /// Home rows from your listening; fetched once per launch.
     for_you: Option<ForYou>,
     for_you_pending: bool,
+    /// Cached "Latest from your artists" and when it was fetched (Unix ms).
+    latest: Vec<AlbumSummary>,
+    latest_at: u64,
     lastfm_key: Option<String>,
     /// What you've played, newest first (saved; merged into Recents).
     played: Vec<HomeEntry>,
@@ -406,13 +412,15 @@ impl App {
             app.played = lib.played;
             app.recent_searches = lib.searches;
             app.saved_albums = lib.albums;
+            app.latest = lib.latest;
+            app.latest_at = lib.latest_at;
             app.refresh_forgotten();
         }
         let covers = Task::batch([app.fetch_home_images(), app.fetch_playlist_images()]);
-        let sign_in = Task::perform(Api::sign_in(cfg.client_id), |r| {
-            Msg::SignedIn(r.map_err(|e| format!("{e:#}")))
-        });
-        (app, Task::batch([sign_in, covers]))
+        app.client_id = cfg.client_id.clone();
+        let sign_in = sign_in_task(cfg.client_id, Duration::ZERO);
+        let prune = Task::perform(prune_image_cache(), |_| Msg::Animate);
+        (app, Task::batch([sign_in, covers, prune]))
     }
 
     fn subscription(&self) -> Subscription<Msg> {
@@ -438,7 +446,61 @@ impl App {
     fn update(&mut self, msg: Msg) -> Task<Msg> {
         let task = self.handle(msg);
         self.sync_mpris();
-        task
+        Task::batch([task, self.fetch_row_thumbs()])
+    }
+
+    /// The page's own cover (playlist/album/Liked Songs), as a home entry so
+    /// `entry_art` can draw it.
+    fn header_entry(&self, view: &View) -> Option<HomeEntry> {
+        match view {
+            View::Tracks(Source::Liked) => Some(HomeEntry::Liked),
+            View::Tracks(Source::Playlist(id)) => {
+                self.known_playlists.get(id).map(|p| HomeEntry::Item(playlist_item(p)))
+            }
+            View::Tracks(Source::Album(id)) => self.albums.get(id).map(|a| {
+                HomeEntry::Item(HomeItem {
+                    kind: HomeKind::Album,
+                    id: id.clone(),
+                    name: a.summary.name.clone(),
+                    subtitle: String::new(),
+                    uri: a.summary.uri.clone(),
+                    image_url: a.summary.image_url.clone(),
+                })
+            }),
+            _ => None,
+        }
+    }
+
+    /// Download cover thumbnails for the songs on the current page (and the
+    /// page's own cover), once per page/list change.
+    fn fetch_row_thumbs(&mut self) -> Task<Msg> {
+        let mut lists: Vec<&Vec<Track>> = Vec::new();
+        match self.current() {
+            View::Tracks(Source::Album(_)) => {} // same cover on every row: none shown
+            View::Tracks(s) => lists.extend(self.tracks.get(s)),
+            View::Artist(id) => {
+                lists.extend(self.tracks.get(&Source::ArtistPopular(id.clone())));
+                lists.extend(self.tracks.get(&Source::ArtistLiked(id.clone())));
+            }
+            View::Search(q) => lists.extend(self.tracks.get(&Source::Search(q.clone()))),
+            View::Home => {}
+        }
+        // Count the header cover too: an album's only becomes known once it loads.
+        let has_header = self.header_entry(self.current()).is_some() as usize;
+        let key = (self.current().clone(), lists.iter().map(|l| l.len()).sum::<usize>() + has_header);
+        if self.thumbs_for.as_ref() == Some(&key) {
+            return Task::none();
+        }
+        self.thumbs_for = Some(key);
+        let mut urls: Vec<String> = lists
+            .iter()
+            .flat_map(|l| l.iter())
+            .filter_map(|t| t.image_url.as_deref().map(thumb_url))
+            .collect();
+        if let Some(HomeEntry::Item(i)) = self.header_entry(self.current()) {
+            urls.extend(i.image_url);
+        }
+        self.fetch_images(urls)
     }
 
     /// Tell MPRIS (top bar, widget, media keys) about any change in what's playing.
@@ -523,6 +585,11 @@ impl App {
                 tasks.push(self.ensure_loaded(&self.current().clone()));
                 return Task::batch(tasks);
             }
+            Msg::SignedIn(Err(e)) if e.starts_with(spotify::OFFLINE) => {
+                // No internet yet (e.g. just woke up): keep trying quietly.
+                self.status = "Waiting for internet…".into();
+                return sign_in_task(self.client_id.clone(), Duration::from_secs(5));
+            }
             Msg::SignedIn(Err(e)) => self.status = format!("Sign-in failed: {e}"),
             Msg::PlaylistsLoaded(Ok(p)) => {
                 self.set_playlists(p);
@@ -541,7 +608,14 @@ impl App {
             Msg::ForYouLoaded(result) => {
                 self.for_you_pending = false;
                 match result {
-                    Ok(f) => {
+                    Ok(mut f) => {
+                        if f.latest_fresh {
+                            self.latest = f.latest.clone();
+                            self.latest_at = now_ms();
+                            self.save_cache();
+                        } else if f.latest.is_empty() {
+                            f.latest = self.latest.clone(); // stale is better than nothing
+                        }
                         self.tracks.insert(Source::Mix("on-repeat".into()), f.on_repeat.clone());
                         self.tracks.insert(Source::Mix("more-like".into()), f.more_like_tracks.clone());
                         let mut urls: Vec<String> = Vec::new();
@@ -941,7 +1015,10 @@ impl App {
                 }
                 self.for_you_pending = true;
                 let key = self.lastfm_key.clone();
-                Task::batch([recent, Task::perform(load_for_you(api, key), Msg::ForYouLoaded)])
+                const TWELVE_HOURS: u64 = 12 * 3600 * 1000;
+                let cached = (!self.latest.is_empty() && now_ms().saturating_sub(self.latest_at) < TWELVE_HOURS)
+                    .then(|| self.latest.clone());
+                Task::batch([recent, Task::perform(load_for_you(api, key, cached), Msg::ForYouLoaded)])
             }
             View::Tracks(Source::Album(id)) => Task::perform(
                 {
@@ -1302,6 +1379,8 @@ impl App {
             played: self.played.clone(),
             searches: self.recent_searches.clone(),
             albums: self.saved_albums.clone(),
+            latest: self.latest.clone(),
+            latest_at: self.latest_at,
             ..Default::default()
         };
         for (source, tracks) in &self.tracks {
@@ -1744,21 +1823,46 @@ impl App {
                     .border_radius(ARTIST_PHOTO / 2.0),
             );
         }
-        // Title with its subtitle underneath, as one block beside the back button/photo.
-        title_row = title_row.push(column![text(title).size(26).font(bold), subtitle].spacing(2));
-        if let Some(uri) = play {
-            title_row = title_row.push(space().width(6)).push(play_btn(uri));
+        // Playlist, album and Liked Songs pages: a big centred cover with the
+        // title, info and Play stacked under it; it scrolls away with the songs.
+        let mut hero: Option<Element<'_, Msg>> = None;
+        if let Some(entry) = self.header_entry(view) {
+            let mut col = column![
+                self.entry_art(&entry, HERO_COVER),
+                space().height(6),
+                text(title).size(30).font(bold),
+                subtitle,
+            ]
+            .spacing(6)
+            .align_x(Alignment::Center);
+            if let Some(uri) = play {
+                col = col.push(space().height(4)).push(play_btn(uri));
+            }
+            hero = Some(container(col).center_x(Length::Fill).into());
+        } else {
+            // Title with its subtitle underneath, as one block beside the back button/photo.
+            title_row = title_row.push(column![text(title).size(26).font(bold), subtitle].spacing(2));
+            if let Some(uri) = play {
+                title_row = title_row.push(space().width(6)).push(play_btn(uri));
+            }
         }
         let header = title_row;
 
         let loading = self.pending.contains(view);
         let body: Element<'_, Msg> = match view {
             View::Home => scrollable(self.home_body()).height(Length::Fill).into(),
-            View::Tracks(source) => match self.tracks.get(source) {
-                Some(tracks) => scrollable(self.track_list(source, tracks)).height(Length::Fill).into(),
-                None if loading => dim("Loading…".into(), c),
-                None => dim(String::new(), c),
-            },
+            View::Tracks(source) => {
+                let list: Element<'_, Msg> = match self.tracks.get(source) {
+                    Some(tracks) => self.track_list(source, tracks),
+                    None if loading => dim("Loading…".into(), c),
+                    None => dim(String::new(), c),
+                };
+                let content: Element<'_, Msg> = match hero {
+                    Some(h) => column![h, list].spacing(24).into(),
+                    None => list,
+                };
+                scrollable(content).height(Length::Fill).into()
+            }
             View::Artist(id) => match self.artists.get(id) {
                 Some(a) => scrollable(self.artist_body(a)).height(Length::Fill).into(),
                 None => dim(if loading { "Loading…".into() } else { String::new() }, c),
@@ -2018,7 +2122,12 @@ impl App {
         for i in range.start..range.end.min(tracks.len()) {
             let t = &tracks[i];
             let current = t.uri == self.now.uri;
-            list = list.push(track_row(i, t, current, source.clone(), show_album, &self.colors));
+            // Album pages: every row would show the same cover, so none.
+            let thumb = match source {
+                Source::Album(_) => None,
+                _ => Some(t.image_url.as_deref().map(thumb_url).and_then(|u| self.images.get(&u))),
+            };
+            list = list.push(track_row(i, t, current, source.clone(), show_album, thumb, &self.colors));
         }
         list.into()
     }
@@ -2155,6 +2264,9 @@ impl App {
             for x in singles {
                 col = col.push(album_row(x, false, c));
             }
+        }
+        if let Some(e) = &a.albums_error {
+            col = col.push(section("Albums", c)).push(dim(format!("Couldn't load albums: {e}"), c));
         }
         col.into()
     }
@@ -2518,20 +2630,36 @@ fn track_row<'a>(
     current: bool,
     source: Source,
     show_album: bool,
+    // None: no cover column. Some(None): cover not loaded yet (placeholder).
+    thumb: Option<Option<&image::Handle>>,
     c: &theme::Colors,
 ) -> Element<'a, Msg> {
     let name_color = if current { c.accent } else { c.fg };
+    let colors = *c;
+    let thumb: Option<Element<'a, Msg>> = thumb.map(|h| match h {
+        Some(h) => image(h.clone()).width(THUMB).height(THUMB).border_radius(4.0).into(),
+        None => container(space())
+            .width(THUMB)
+            .height(THUMB)
+            .style(move |_| container::Style {
+                background: Some(Color { a: 0.08, ..colors.fg }.into()),
+                border: iced::Border { radius: 4.0.into(), ..Default::default() },
+                ..container::Style::default()
+            })
+            .into(),
+    });
     let artists: Element<'a, Msg> = if t.artist_refs.is_empty() {
         text(&t.artists).size(12).color(c.fg_dim).into()
     } else {
         artist_links(&t.artist_refs, c, 12.0)
     };
-    let mut line = row![
-        text((index + 1).to_string()).size(13).width(36).color(c.fg_dim),
-        column![text(&t.name).size(14).color(name_color), artists].width(Length::FillPortion(3)),
-    ]
-    .spacing(12)
-    .align_y(Alignment::Center);
+    let mut line = row![text((index + 1).to_string()).size(13).width(36).color(c.fg_dim)]
+        .spacing(12)
+        .align_y(Alignment::Center);
+    if let Some(thumb) = thumb {
+        line = line.push(thumb);
+    }
+    line = line.push(column![text(&t.name).size(14).color(name_color), artists].width(Length::FillPortion(3)));
     if show_album {
         let album: Element<'a, Msg> = match &t.album {
             Some(a) => link(&a.name, 13.0, c.fg_dim, c)
@@ -2696,19 +2824,41 @@ struct ForYou {
     more_like: String,
     more_like_tracks: Vec<Track>,
     lastfm_error: Option<String>,
+    /// `latest` was fetched now (rather than reused from the cache).
+    latest_fresh: bool,
 }
 
-async fn load_for_you(api: Api, lastfm_key: Option<String>) -> Result<ForYou, String> {
+async fn load_for_you(
+    api: Api,
+    lastfm_key: Option<String>,
+    cached_latest: Option<Vec<AlbumSummary>>,
+) -> Result<ForYou, String> {
     use futures_util::future::join_all;
     let err = |e: anyhow::Error| format!("{e:#}");
     let (tracks, artists) = tokio::join!(api.top_tracks("short_term", 20), api.top_artists("medium_term", 12));
     let mut f = ForYou { on_repeat: tracks.map_err(err)?, top_artists: artists.map_err(err)?, ..ForYou::default() };
 
-    let releases = join_all(f.top_artists.iter().take(10).map(|a| api.latest_release(&a.id))).await;
-    let mut latest: Vec<AlbumSummary> = releases.into_iter().filter_map(|r| r.ok().flatten()).collect();
-    latest.sort_by(|a, b| b.released.cmp(&a.released));
-    latest.dedup_by(|a, b| a.id == b.id);
-    f.latest = latest;
+    // Reuse the cached row if it's recent: it costs ~10 requests.
+    if let Some(cached) = cached_latest {
+        f.latest = cached;
+    } else {
+        // One at a time, stopping at the first error (e.g. a rate limit), so a
+        // block isn't hit 10 times at once.
+        let mut latest: Vec<AlbumSummary> = Vec::new();
+        for a in f.top_artists.iter().take(10) {
+            match api.latest_release(&a.id).await {
+                Ok(r) => latest.extend(r),
+                Err(e) => {
+                    log::warn!("latest releases: {e:#}");
+                    break;
+                }
+            }
+        }
+        latest.sort_by(|a, b| b.released.cmp(&a.released));
+        latest.dedup_by(|a, b| a.id == b.id);
+        f.latest_fresh = !latest.is_empty();
+        f.latest = latest;
+    }
 
     let Some(key) = lastfm_key else { return Ok(f) };
     // Rotate the seeds daily through your top 5, so the rows change.
@@ -2857,7 +3007,19 @@ fn top_image(r: &SearchResults, top: Top) -> Option<String> {
 /// Widget id of the search box (Ctrl+F focuses it).
 const SEARCH_ID: &str = "search";
 
+/// Download an image, keeping a copy in ~/.cache/rustify/images so it shows
+/// instantly next time. (Spotify image URLs end in a unique id, so that's the
+/// file name; the content behind a URL never changes.)
 async fn fetch_image(url: String) -> Result<image::Handle, String> {
+    let file = image_cache_dir().zip(url.rsplit('/').next().filter(|n| {
+        !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric())
+    }))
+    .map(|(dir, name)| dir.join(name));
+    if let Some(f) = &file
+        && let Ok(bytes) = tokio::fs::read(f).await
+    {
+        return Ok(image::Handle::from_bytes(bytes));
+    }
     let bytes = reqwest::get(&url)
         .await
         .and_then(|r| r.error_for_status())
@@ -2865,7 +3027,45 @@ async fn fetch_image(url: String) -> Result<image::Handle, String> {
         .bytes()
         .await
         .map_err(|e| e.to_string())?;
+    if let Some(f) = &file {
+        let _ = tokio::fs::create_dir_all(f.parent().unwrap()).await;
+        let _ = tokio::fs::write(f, &bytes).await;
+    }
     Ok(image::Handle::from_bytes(bytes))
+}
+
+fn image_cache_dir() -> Option<std::path::PathBuf> {
+    dirs::cache_dir().map(|d| d.join("rustify/images"))
+}
+
+/// Keep the image cache under ~100 MB by deleting the least recently written
+/// files. Run once at startup, in the background.
+async fn prune_image_cache() {
+    const LIMIT: u64 = 100 * 1024 * 1024;
+    let Some(dir) = image_cache_dir() else { return };
+    let Ok(mut rd) = tokio::fs::read_dir(&dir).await else { return };
+    let mut files = Vec::new();
+    while let Ok(Some(e)) = rd.next_entry().await {
+        if let Ok(m) = e.metadata().await {
+            files.push((m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len(), e.path()));
+        }
+    }
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    files.sort(); // oldest first
+    for (_, len, path) in files {
+        if total <= LIMIT {
+            break;
+        }
+        if tokio::fs::remove_file(&path).await.is_ok() {
+            total -= len;
+        }
+    }
+}
+
+/// The 64 px version of a Spotify album cover URL (same image id, different
+/// size prefix): 300 px `ab67616d00001e02`, 640 px `ab67616d0000b273`.
+fn thumb_url(url: &str) -> String {
+    url.replace("ab67616d00001e02", "ab67616d00004851").replace("ab67616d0000b273", "ab67616d00004851")
 }
 
 /// Home grid tile height (and its cover size) and Recents card cover size.
@@ -2902,6 +3102,23 @@ fn greeting() -> String {
 
 /// Artist page photo diameter in pixels.
 const ARTIST_PHOTO: f32 = 160.0;
+
+/// Sign in to Spotify after `delay` (used to retry while offline).
+fn sign_in_task(client_id: String, delay: Duration) -> Task<Msg> {
+    Task::perform(
+        async move {
+            tokio::time::sleep(delay).await;
+            Api::sign_in(client_id).await
+        },
+        |r| Msg::SignedIn(r.map_err(|e| format!("{e:#}"))),
+    )
+}
+
+/// Cover size at the top of playlist/album pages (Spotify's is ~232).
+const HERO_COVER: f32 = 232.0;
+
+/// Song row thumbnail size.
+const THUMB: f32 = 40.0;
 
 /// Sidebar cover size.
 const LIB_COVER: f32 = 44.0;

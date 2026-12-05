@@ -75,6 +75,15 @@ Skipped for now
 
 ## Maybe: publish on GitHub
 Only if it turns out good. Things to sort out first:
+- Package as a Flatpak (user wants this, 2026-12-04). Permissions: network (Spotify + Soloist on localhost),
+  --own-name=org.mpris.MediaPlayer2.rustify (media keys), read ~/.config/gtk-4.0/noctalia.css (theme).
+  Soloist can't be bundled (closed source, no redistribution). Preferred plan: Rustify downloads it itself
+  on first run from Spotify's CDN (https://soloist-builds.spotifycdn.com/soloist_release_x86_64.tar.gz,
+  the same URL the AUR package uses), stores it in its app data, starts it itself (no systemd unit), and
+  re-downloads when the 90-day build nears expiry. Alternative: Flathub extra-data (like the Spotify
+  Flatpak), but that pins a checksum while the CDN URL always serves the latest build.
+  Check Spotify's Soloist terms on automated downloads before publishing. Each user still needs
+  Premium, a Soloist API key and their own Spotify developer app (onboarding flow in-app)
 - Users need Premium + their own Soloist API key (Soloist binaries can't be redistributed; point to the AUR/official download)
 - Each user brings their own Client ID (dev-mode apps only allow a few approved accounts); README explains the setup
 - Name: `rustify` is already taken on crates.io (unrelated library), and "-ify" sits close to Spotify's trademark. Consider renaming

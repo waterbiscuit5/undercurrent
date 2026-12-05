@@ -1,6 +1,7 @@
 //! Spotify Web API: sign-in and reading your library.
 
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -27,6 +28,30 @@ const SCOPES: &[&str] = &[
     "user-top-read",
 ];
 const API: &str = "https://api.spotify.com/v1";
+
+/// Start of the error when Spotify can't be reached at all (e.g. just woke
+/// from sleep and Wi-Fi isn't back yet): retry later, don't sign in again.
+pub const OFFLINE: &str = "offline";
+
+/// "15 h 8 min", "4 min", "30 s".
+fn fmt_wait(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..60 => format!("{s} s"),
+        60..3600 => format!("{} min", s / 60),
+        _ => format!("{} h {} min", s / 3600, s % 3600 / 60),
+    }
+}
+
+/// Can we reach Spotify's login server at all?
+async fn online() -> bool {
+    reqwest::Client::new()
+        .get("https://accounts.spotify.com/")
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .is_ok()
+}
 
 #[derive(Deserialize)]
 pub struct Config {
@@ -169,6 +194,8 @@ pub struct Artist {
     pub popular: Vec<Track>,
     /// Albums, then singles/EPs, newest first within each.
     pub albums: Vec<AlbumSummary>,
+    /// Why albums are missing, if loading them failed (e.g. rate limit).
+    pub albums_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -190,6 +217,20 @@ pub struct Api {
     client_id: Arc<String>,
     token: Arc<Mutex<Token>>,
     http: reqwest::Client,
+    /// Endpoints Spotify rate-limited (429), and until when. We don't ask
+    /// again before then: retrying early can extend the block.
+    blocked: Arc<std::sync::Mutex<HashMap<String, Instant>>>,
+}
+
+/// "artists/0WwSk…/albums?limit=10" -> "artists/{id}/albums": rate limits
+/// apply per kind of request, not per artist.
+fn endpoint_key(url: &str) -> String {
+    let path = url.strip_prefix(API).unwrap_or(url);
+    let path = path.split('?').next().unwrap_or_default();
+    path.split('/')
+        .map(|seg| if seg.len() >= 16 && seg.chars().all(|c| c.is_ascii_alphanumeric()) { "{id}" } else { seg })
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 impl std::fmt::Debug for Api {
@@ -206,6 +247,7 @@ impl Api {
             client_id: Arc::new(client_id),
             token: Arc::new(Mutex::new(token)),
             http: reqwest::Client::new(),
+            blocked: Arc::default(),
         })
     }
 
@@ -218,23 +260,44 @@ impl Api {
     }
 
     async fn get(&self, url: &str) -> Result<Value> {
+        let key = endpoint_key(url);
+        if let Some(until) = self.blocked.lock().unwrap().get(&key)
+            && let Some(left) = until.checked_duration_since(Instant::now())
+        {
+            anyhow::bail!("Spotify is rate-limiting this ({key}) for another {}", fmt_wait(left));
+        }
         let token = self.access_token().await?;
-        Ok(self
-            .http
-            .get(url)
-            .bearer_auth(token)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?)
+        let resp = self.http.get(url).bearer_auth(token).send().await?;
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let secs = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(30);
+            let wait = Duration::from_secs(secs);
+            self.blocked.lock().unwrap().insert(key.clone(), Instant::now() + wait);
+            log::warn!("rate limited on {key} for {}", fmt_wait(wait));
+            anyhow::bail!("Spotify is rate-limiting this ({key}) for another {}", fmt_wait(wait));
+        }
+        Ok(resp.error_for_status()?.json().await?)
     }
 
     /// Follow Spotify's `next` links and collect every page's items.
     async fn get_all(&self, first_url: String) -> Result<Vec<Value>> {
+        self.get_pages(first_url, usize::MAX).await
+    }
+
+    /// Like `get_all`, but at most `max_pages` requests.
+    async fn get_pages(&self, first_url: String, max_pages: usize) -> Result<Vec<Value>> {
         let mut items = Vec::new();
         let mut url = Some(first_url);
+        let mut pages = 0;
         while let Some(u) = url {
+            pages += 1;
+            if pages > max_pages {
+                break;
+            }
             let page = self.get(&u).await?;
             if let Some(arr) = page["items"].as_array() {
                 items.extend(arr.iter().cloned());
@@ -279,10 +342,19 @@ impl Api {
     /// artist's top tracks or related artists: both return 403.)
     pub async fn artist(&self, id: &str) -> Result<Artist> {
         let a = self.get(&format!("{API}/artists/{id}")).await?;
-        // This endpoint allows at most 10 per page.
-        let items = self
-            .get_all(format!("{API}/artists/{id}/albums?include_groups=album,single&limit=10"))
-            .await?;
+        // This endpoint allows at most 10 per page; 5 pages (50 releases) is
+        // plenty and keeps us clear of rate limits. The page still loads if
+        // this fails.
+        let (items, albums_error) = match self
+            .get_pages(format!("{API}/artists/{id}/albums?include_groups=album,single&limit=10"), 5)
+            .await
+        {
+            Ok(items) => (items, None),
+            Err(e) => {
+                log::warn!("albums for artist {id}: {e:#}");
+                (Vec::new(), Some(format!("{e:#}")))
+            }
+        };
         let mut albums: Vec<AlbumSummary> = items.iter().filter_map(parse_album).collect();
         albums.sort_by(|x, y| (x.kind != "album").cmp(&(y.kind != "album")).then(y.year.cmp(&x.year)));
         let name = a["name"].as_str().unwrap_or("Artist").to_string();
@@ -300,6 +372,7 @@ impl Api {
             name,
             popular,
             albums,
+            albums_error,
         })
     }
 
@@ -646,14 +719,18 @@ async fn fetch_token(client_id: &str) -> Result<Token> {
     // A login from an older Rustify may lack scopes we need now.
     let saved = saved.filter(|s| SCOPES.iter().all(|w| s.scopes.iter().any(|h| h == w)));
 
+    // Without internet the browser sign-in can't work either, and a failed
+    // refresh doesn't mean the saved login is bad: report "offline" instead.
     let token = match saved {
         Some(s) => match client.refresh_token_async(&s.refresh_token).await {
             Ok(t) => t,
+            Err(e) if !online().await => anyhow::bail!("{OFFLINE}: can't reach Spotify ({e})"),
             Err(e) => {
                 log::warn!("saved login didn't work ({e}), signing in again");
                 client.get_access_token_async().await?
             }
         },
+        None if !online().await => anyhow::bail!("{OFFLINE}: can't reach Spotify"),
         None => client.get_access_token_async().await?,
     };
 
