@@ -5,6 +5,7 @@
 //! keeps a live connection to Soloist for the player bar, and tells it what to play.
 
 mod cache;
+mod lastfm;
 mod mpris;
 mod soloist;
 mod spotify;
@@ -26,13 +27,13 @@ use iced::{
     Point, keyboard,
     widget::{
         Id, button, column, container, image, mouse_area, opaque, pin, row, rule, scrollable,
-        slider, space, stack, svg, text, text_input,
+        slider, space, stack, svg, text, text_input, tooltip,
     },
 };
 use serde_json::Value;
 use soloist::Remote;
 use spotify::{
-    Album, Api, Artist, DJ_URI, HomeEntry, HomeItem, HomeKind, PlayRequest, Playlist, Ref,
+    Album, AlbumSummary, Api, Artist, ArtistSummary, DJ_URI, HomeEntry, HomeItem, HomeKind, PlayRequest, Playlist, Ref,
     SearchResults, Track,
 };
 
@@ -68,6 +69,8 @@ enum Source {
     ArtistLiked(String),
     /// An artist's popular songs (search-based stand-in for top tracks).
     ArtistPopular(String),
+    /// A home page song row: "on-repeat", "more-like" or "forgotten".
+    Mix(String),
 }
 
 /// A page in the main area. Navigation keeps a history of these for Back.
@@ -129,6 +132,8 @@ enum Msg {
     CoverLoaded(String, Result<image::Handle, String>),
     /// Show/hide the now-playing panel on the right.
     TogglePanel,
+    /// Collapse/expand the library sidebar on the left.
+    ToggleLibrary,
     /// Clicked a queue song: skip forward this many songs to reach it.
     SkipForward(usize),
     /// The colour picked from a cover (keyed by its URL).
@@ -137,6 +142,9 @@ enum Msg {
     Animate,
     ArtistImage(String, Result<image::Handle, String>), // artist id
     HomeLoaded(Result<Vec<HomeEntry>, String>),
+    /// Home rows built from your listening (and Last.fm).
+    ForYouLoaded(Result<ForYou, String>),
+    SavedAlbumsLoaded(Result<Vec<AlbumSummary>, String>),
     /// A cover for a home tile/card (keyed by URL).
     ImageLoaded(String, Result<image::Handle, String>),
     /// ▶ on a home tile.
@@ -335,6 +343,14 @@ struct App {
     queue_for: String,
     /// The now-playing panel is shown unless hidden.
     hide_panel: bool,
+    /// Library sidebar shrunk to a column of covers.
+    library_collapsed: bool,
+    /// Albums saved to your library (sidebar).
+    saved_albums: Vec<AlbumSummary>,
+    /// Home rows from your listening; fetched once per launch.
+    for_you: Option<ForYou>,
+    for_you_pending: bool,
+    lastfm_key: Option<String>,
     /// What you've played, newest first (saved; merged into Recents).
     played: Vec<HomeEntry>,
     /// Recent searches, newest first (saved).
@@ -370,6 +386,7 @@ impl App {
                 .soloist_ws
                 .unwrap_or_else(|| soloist::DEFAULT_WS.to_string()),
             device_name: cfg.device_name.unwrap_or_else(|| "Rustify".to_string()),
+            lastfm_key: cfg.lastfm_api_key.filter(|k| !k.trim().is_empty()),
             status: "Signing in…".into(),
             colors: theme::load().unwrap_or_default(),
             theme_modified: theme::modified(),
@@ -388,8 +405,10 @@ impl App {
             app.set_home(lib.home);
             app.played = lib.played;
             app.recent_searches = lib.searches;
+            app.saved_albums = lib.albums;
+            app.refresh_forgotten();
         }
-        let covers = app.fetch_home_images();
+        let covers = Task::batch([app.fetch_home_images(), app.fetch_playlist_images()]);
         let sign_in = Task::perform(Api::sign_in(cfg.client_id), |r| {
             Msg::SignedIn(r.map_err(|e| format!("{e:#}")))
         });
@@ -490,12 +509,17 @@ impl App {
             Msg::SignedIn(Ok(api)) => {
                 self.api = Some(api.clone());
                 self.status = "Loading your library…".into();
+                let albums_api = api.clone();
                 let playlists = Task::perform(
                     async move { api.playlists().await.map_err(|e| format!("{e:#}")) },
                     Msg::PlaylistsLoaded,
                 );
                 // Refresh Liked Songs too (used for "your liked songs" on artist pages).
-                let mut tasks = vec![playlists, self.ensure_loaded(&View::Tracks(Source::Liked))];
+                let albums = Task::perform(
+                    async move { albums_api.saved_albums().await.map_err(|e| format!("{e:#}")) },
+                    Msg::SavedAlbumsLoaded,
+                );
+                let mut tasks = vec![playlists, albums, self.ensure_loaded(&View::Tracks(Source::Liked))];
                 tasks.push(self.ensure_loaded(&self.current().clone()));
                 return Task::batch(tasks);
             }
@@ -504,9 +528,39 @@ impl App {
                 self.set_playlists(p);
                 self.status.clear();
                 self.save_cache();
-                return self.fetch_home_images(); // playlists can fill the home grid
+                // Playlists can fill the home grid, and the sidebar shows their covers.
+                return Task::batch([self.fetch_home_images(), self.fetch_playlist_images()]);
             }
             Msg::PlaylistsLoaded(Err(e)) => self.status = format!("Couldn't load playlists: {e}"),
+            Msg::SavedAlbumsLoaded(Ok(albums)) => {
+                self.saved_albums = albums;
+                self.save_cache();
+                return self.fetch_playlist_images();
+            }
+            Msg::SavedAlbumsLoaded(Err(e)) => log::warn!("saved albums: {e}"),
+            Msg::ForYouLoaded(result) => {
+                self.for_you_pending = false;
+                match result {
+                    Ok(f) => {
+                        self.tracks.insert(Source::Mix("on-repeat".into()), f.on_repeat.clone());
+                        self.tracks.insert(Source::Mix("more-like".into()), f.more_like_tracks.clone());
+                        let mut urls: Vec<String> = Vec::new();
+                        urls.extend(f.on_repeat.iter().chain(&f.more_like_tracks).filter_map(|t| t.image_url.clone()));
+                        urls.extend(f.top_artists.iter().chain(&f.similar).filter_map(|a| a.image_url.clone()));
+                        urls.extend(f.latest.iter().filter_map(|a| a.image_url.clone()));
+                        if let Some(e) = &f.lastfm_error {
+                            log::warn!("{e}");
+                        }
+                        self.for_you = Some(f);
+                        self.refresh_forgotten();
+                        if let Some(t) = self.tracks.get(&Source::Mix("forgotten".into())) {
+                            urls.extend(t.iter().filter_map(|t| t.image_url.clone()));
+                        }
+                        return self.fetch_images(urls);
+                    }
+                    Err(e) => log::warn!("home rows: {e}"),
+                }
+            }
             Msg::Navigate(view) => return self.navigate(view),
             Msg::Back => {
                 if self.history.len() > 1 {
@@ -647,6 +701,7 @@ impl App {
             }
             Msg::CoverLoaded(_, Err(e)) => log::warn!("cover art: {e}"),
             Msg::TogglePanel => self.hide_panel = !self.hide_panel,
+            Msg::ToggleLibrary => self.library_collapsed = !self.library_collapsed,
             Msg::CoverColor(url, color) => {
                 // Ignore it if the song changed again while we were working it out.
                 if self.now.cover_small.as_deref() == Some(url.as_str()) {
@@ -876,10 +931,18 @@ impl App {
         }
         let err = |e: anyhow::Error| format!("{e:#}");
         match view.clone() {
-            View::Home => Task::perform(
-                async move { api.recent_contexts().await.map_err(err) },
-                Msg::HomeLoaded,
-            ),
+            View::Home => {
+                let recent = {
+                    let api = api.clone();
+                    Task::perform(async move { api.recent_contexts().await.map_err(err) }, Msg::HomeLoaded)
+                };
+                if self.for_you.is_some() || self.for_you_pending {
+                    return recent;
+                }
+                self.for_you_pending = true;
+                let key = self.lastfm_key.clone();
+                Task::batch([recent, Task::perform(load_for_you(api, key), Msg::ForYouLoaded)])
+            }
             View::Tracks(Source::Album(id)) => Task::perform(
                 {
                     let id = id.clone();
@@ -951,6 +1014,199 @@ impl App {
             add(HomeEntry::Item(playlist_item(p)), &mut grid);
         }
         grid
+    }
+
+    /// Sidebar covers for your playlists and saved albums.
+    fn fetch_playlist_images(&mut self) -> Task<Msg> {
+        let urls = self
+            .playlists
+            .iter()
+            .map(|p| p.image_url.clone())
+            .chain(self.saved_albums.iter().map(|a| a.image_url.clone()))
+            .flatten()
+            .collect();
+        self.fetch_images(urls)
+    }
+
+    /// "Forgotten favourites": older liked songs you're not playing lately,
+    /// a different handful each day.
+    fn refresh_forgotten(&mut self) {
+        let Some(liked) = self.tracks.get(&Source::Liked) else { return };
+        let recent: HashSet<&str> = self
+            .for_you
+            .iter()
+            .flat_map(|f| f.on_repeat.iter())
+            .map(|t| t.uri.as_str())
+            .collect();
+        // Liked Songs is newest first: skip the recent part.
+        let skip = if liked.len() > 300 { 150 } else { liked.len() / 2 };
+        let pool: Vec<&Track> = liked.iter().skip(skip).filter(|t| !recent.contains(t.uri.as_str())).collect();
+        let mut seed = now_ms() / 86_400_000; // today's date
+        let mut picked: Vec<Track> = Vec::new();
+        let mut used = HashSet::new();
+        for _ in 0..pool.len().min(15) * 3 {
+            if picked.len() >= 15 {
+                break;
+            }
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let i = ((seed >> 33) as usize) % pool.len();
+            if used.insert(i) {
+                picked.push(pool[i].clone());
+            }
+        }
+        self.tracks.insert(Source::Mix("forgotten".into()), picked);
+    }
+
+    fn mix_title(&self, s: &Source) -> String {
+        match s {
+            Source::Mix(m) if m == "on-repeat" => "On repeat".into(),
+            Source::Mix(m) if m == "forgotten" => "Forgotten favourites".into(),
+            Source::Mix(m) if m == "more-like" => match &self.for_you {
+                Some(f) if !f.more_like.is_empty() => format!("More like {}", f.more_like),
+                _ => "More like this".into(),
+            },
+            _ => "Songs".into(),
+        }
+    }
+
+    /// A square (or round) cover with a title and subtitle underneath.
+    fn cover_card(&self, url: Option<&String>, title: String, sub: String, round: bool, msg: Msg) -> Element<'_, Msg> {
+        let c = self.colors;
+        const SIZE: f32 = 150.0;
+        let radius = if round { SIZE / 2.0 } else { 6.0 };
+        let art: Element<'_, Msg> = match url.and_then(|u| self.images.get(u)) {
+            Some(h) => image(h.clone())
+                .width(SIZE)
+                .height(SIZE)
+                .content_fit(iced::ContentFit::Cover)
+                .border_radius(radius)
+                .into(),
+            None => container(space()).width(SIZE).height(SIZE).style(move |_| container::Style {
+                background: Some(Color { a: 0.08, ..c.fg }.into()),
+                border: iced::Border { radius: radius.into(), ..Default::default() },
+                ..container::Style::default()
+            }).into(),
+        };
+        button(
+            column![
+                art,
+                card_text(title, 14.0, SIZE, c.fg),
+                card_text(sub, 12.0, SIZE, c.fg_dim),
+            ]
+            .spacing(6),
+        )
+        .padding(8)
+        .style(hover_row(c, false))
+        .on_press(msg)
+        .into()
+    }
+
+    /// A titled, sideways-scrolling row of cards; the title links to `all` if given.
+    fn card_row<'a>(&'a self, title: String, all: Option<View>, cards: Vec<Element<'a, Msg>>) -> Element<'a, Msg> {
+        let c = &self.colors;
+        // Owned title (section() borrows its text).
+        let title_el = || -> Element<'a, Msg> {
+            container(text(title.clone()).size(18).color(c.fg).font(Font {
+                weight: iced::font::Weight::Bold,
+                ..Font::DEFAULT
+            }))
+            .padding([8, 0])
+            .into()
+        };
+        let heading: Element<'_, Msg> = match all {
+            Some(v) => row![
+                title_el(),
+                space().width(Length::Fill),
+                link("Show all", 13.0, c.fg_dim, c).on_press(Msg::Navigate(v)),
+            ]
+            .align_y(Alignment::Center)
+            .into(),
+            None => title_el(),
+        };
+        let mut r = row![].spacing(6);
+        for card in cards {
+            r = r.push(card);
+        }
+        column![
+            heading,
+            scrollable(r).direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new().width(4).scroller_width(4).spacing(6),
+            )),
+        ]
+        .spacing(6)
+        .into()
+    }
+
+    /// A row of song cards from a Mix list; clicking plays from that song.
+    fn song_row(&self, mix: &str) -> Option<Element<'_, Msg>> {
+        let source = Source::Mix(mix.into());
+        let tracks = self.tracks.get(&source).filter(|t| !t.is_empty())?;
+        let cards = tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                self.cover_card(
+                    t.image_url.as_ref(),
+                    t.name.clone(),
+                    t.artists.clone(),
+                    false,
+                    Msg::PlayTrack(source.clone(), i),
+                )
+            })
+            .collect();
+        Some(self.card_row(self.mix_title(&source), Some(View::Tracks(source.clone())), cards))
+    }
+
+    fn artist_row<'a>(&'a self, title: String, artists: &'a [ArtistSummary]) -> Option<Element<'a, Msg>> {
+        if artists.is_empty() {
+            return None;
+        }
+        let cards = artists
+            .iter()
+            .map(|a| {
+                self.cover_card(
+                    a.image_url.as_ref(),
+                    a.name.clone(),
+                    "Artist".into(),
+                    true,
+                    Msg::Navigate(View::Artist(a.id.clone())),
+                )
+            })
+            .collect();
+        Some(self.card_row(title, None, cards))
+    }
+
+    /// Home rows below Recents.
+    fn for_you_rows(&self) -> Vec<Element<'_, Msg>> {
+        let mut rows = Vec::new();
+        rows.extend(self.song_row("on-repeat"));
+        if let Some(f) = &self.for_you {
+            rows.extend(self.artist_row("Your top artists".into(), &f.top_artists));
+            if !f.similar_to.is_empty() {
+                rows.extend(self.artist_row(format!("Because you listen to {}", f.similar_to), &f.similar));
+            }
+        }
+        rows.extend(self.song_row("more-like"));
+        if let Some(f) = &self.for_you
+            && !f.latest.is_empty()
+        {
+            let cards = f
+                .latest
+                .iter()
+                .map(|a| {
+                    self.cover_card(
+                        a.image_url.as_ref(),
+                        a.name.clone(),
+                        format!("{} · {}", a.year, a.artists),
+                        false,
+                        Msg::Navigate(View::Tracks(Source::Album(a.id.clone()))),
+                    )
+                })
+                .collect();
+            rows.push(self.card_row("Latest from your artists".into(), None, cards));
+        }
+        rows.extend(self.song_row("forgotten"));
+        rows
     }
 
     /// Recents: what Rustify saw you play, then Spotify's history, no repeats.
@@ -1045,6 +1301,7 @@ impl App {
             home: self.home.clone(),
             played: self.played.clone(),
             searches: self.recent_searches.clone(),
+            albums: self.saved_albums.clone(),
             ..Default::default()
         };
         for (source, tracks) in &self.tracks {
@@ -1101,7 +1358,11 @@ impl App {
                 None => PlayRequest::Tracks(vec![track_uri.clone()]),
             },
             // No context URI for these; hand over the list from here (up to 100).
-            Source::Liked | Source::Search(_) | Source::ArtistLiked(_) | Source::ArtistPopular(_) => {
+            Source::Liked
+            | Source::Search(_)
+            | Source::ArtistLiked(_)
+            | Source::ArtistPopular(_)
+            | Source::Mix(_) => {
                 PlayRequest::Tracks(tracks.iter().skip(index).take(100).map(|t| t.uri.clone()).collect())
             }
         };
@@ -1272,46 +1533,126 @@ impl App {
         .into()
     }
 
+    /// Library sidebar, Spotify-style: covers with names, or (collapsed) just
+    /// a slim column of covers with the name on hover.
     fn sidebar(&self) -> Element<'_, Msg> {
-        let current = self.current();
-        let item = |label: &str, source: Source| {
-            let selected = *current == View::Tracks(source.clone());
-            button(text(label.to_string()).size(14))
-                .width(Length::Fill)
-                .padding([6, 12])
-                .style({
-                    let colors = self.colors;
-                    move |t, st| {
-                        if selected { button::primary(t, st) } else { hover_row(colors, false)(t, st) }
-                    }
-                })
-                .on_press(Msg::Navigate(View::Tracks(source)))
-        };
+        let c = self.colors;
+        let collapsed = self.library_collapsed;
+        let bold = Font { weight: iced::font::Weight::Bold, ..Font::DEFAULT };
 
-        let dj = button(text("✦  DJ").size(14))
-            .width(Length::Fill)
-            .padding([6, 12])
-            .style(hover_row(self.colors, false))
-            .on_press(Msg::PlayUri(DJ_URI.into()));
-
-        let mut list = column![
-            text("Library").size(12).color(self.colors.fg_dim),
-            dj,
-            item("♥  Liked Songs", Source::Liked),
-            space().height(8),
-            text("Playlists").size(12).color(self.colors.fg_dim),
+        // Header: library icon (toggles), plus the title when expanded.
+        // Fixed-size svg: icon() fills its parent, which would stretch the button.
+        let mut head = row![
+            svg(ICONS.library.clone())
+                .width(20)
+                .height(20)
+                .style(move |_, _| svg::Style { color: Some(c.fg_dim) })
         ]
-        .spacing(2)
-        .padding(8);
-        for p in &self.playlists {
-            list = list.push(item(&p.name, Source::Playlist(p.id.clone())));
+        .spacing(10)
+        .align_y(Alignment::Center);
+        if !collapsed {
+            head = head.push(text("Your Library").size(15).font(bold).color(c.fg));
         }
+        let toggle = button(head)
+        .padding([8, 10])
+        .style(hover_row(c, false))
+        .on_press(Msg::ToggleLibrary);
+
+        let mut entries: Vec<(HomeEntry, Option<View>)> = vec![
+            (HomeEntry::Dj, None),
+            (HomeEntry::Liked, Some(View::Tracks(Source::Liked))),
+        ];
+        for p in &self.playlists {
+            entries.push((HomeEntry::Item(playlist_item(p)), Some(View::Tracks(Source::Playlist(p.id.clone())))));
+        }
+        for a in &self.saved_albums {
+            let item = HomeItem {
+                kind: HomeKind::Album,
+                id: a.id.clone(),
+                name: a.name.clone(),
+                subtitle: format!("{} · {}", capitalise(&a.kind), a.artists),
+                uri: a.uri.clone(),
+                image_url: a.image_url.clone(),
+            };
+            entries.push((HomeEntry::Item(item), Some(View::Tracks(Source::Album(a.id.clone())))));
+        }
+
+        let mut list = column![].spacing(2);
+        for (entry, view) in entries {
+            let selected = view.as_ref() == Some(self.current());
+            let playing = entry_key(&entry) == self.playing_key();
+            let msg = match &view {
+                Some(v) => Msg::Navigate(v.clone()),
+                None => Msg::PlayUri(DJ_URI.into()), // DJ just plays
+            };
+            let name = Self::entry_name(&entry).to_string();
+            let art = self.entry_art(&entry, LIB_COVER);
+            let face: Element<'_, Msg> = if collapsed {
+                art
+            } else {
+                let sub = match &entry {
+                    HomeEntry::Dj => "Your personal DJ".to_string(),
+                    HomeEntry::Liked => format!("Playlist · {}", self.count_label(&Source::Liked)),
+                    HomeEntry::Item(i) => i.subtitle.clone(),
+                };
+                row![
+                    art,
+                    column![
+                        text(name.clone())
+                            .size(14)
+                            .color(if playing { c.accent } else { c.fg })
+                            .wrapping(text::Wrapping::None),
+                        text(sub).size(12).color(c.fg_dim).wrapping(text::Wrapping::None),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .into()
+            };
+            let btn = button(face)
+                .width(if collapsed { Length::Shrink } else { Length::Fill })
+                .padding(6)
+                .style(hover_row(c, selected))
+                .on_press(msg);
+            list = list.push(if collapsed {
+                Element::from(tooltip(
+                    btn,
+                    container(text(name).size(13))
+                        .padding([4, 8])
+                        .style(move |_| container::Style {
+                            background: Some(c.surface.into()),
+                            text_color: Some(c.fg),
+                            border: iced::Border { radius: 6.0.into(), width: 1.0, color: Color { a: 0.15, ..c.fg } },
+                            ..container::Style::default()
+                        }),
+                    tooltip::Position::Right,
+                ))
+            } else {
+                btn.into()
+            });
+        }
+
         let surface = self.colors.surface;
-        container(scrollable(list))
-            .width(260)
-            .height(Length::Fill)
-            .style(move |_| surface_style(surface))
-            .into()
+        container(
+            column![toggle, scrollable(list).height(Length::Fill)]
+                .spacing(6)
+                .padding(8)
+                .align_x(if collapsed { Alignment::Center } else { Alignment::Start }),
+        )
+        .width(if collapsed { LIB_COVER + 12.0 + 16.0 } else { 280.0 })
+        .height(Length::Fill)
+        .style(move |_| surface_style(surface))
+        .into()
+    }
+
+    /// Key of what's playing from (to highlight it in the sidebar).
+    fn playing_key(&self) -> String {
+        match self.context_entry() {
+            Some(e) => entry_key(&e),
+            None => String::new(),
+        }
     }
 
     /// The main area: whatever page is on top of the history.
@@ -1384,6 +1725,7 @@ impl App {
             View::Tracks(Source::ArtistLiked(_) | Source::ArtistPopular(_)) => {
                 ("Songs".into(), dim(String::new(), c), None)
             }
+            View::Tracks(s @ Source::Mix(_)) => (self.mix_title(s), dim(self.count_label(s), c), None),
             View::Artist(id) => match self.artists.get(id) {
                 Some(a) => (a.name.clone(), dim("Artist".into(), c), Some(a.uri.clone())),
                 None => ("Artist".into(), dim(String::new(), c), None),
@@ -1459,6 +1801,9 @@ impl App {
             );
         } else if !self.home_fresh {
             col = col.push(dim("Loading your recent listening…".into(), c));
+        }
+        for r in self.for_you_rows() {
+            col = col.push(space().height(6)).push(r);
         }
         col.into()
     }
@@ -1603,8 +1948,8 @@ impl App {
         button(
             column![
                 self.entry_art(e, CARD),
-                text(Self::entry_name(e).to_string()).size(14).width(CARD),
-                text(sub).size(12).color(c.fg_dim).width(CARD),
+                card_text(Self::entry_name(e).to_string(), 14.0, CARD, c.fg),
+                card_text(sub, 12.0, CARD, c.fg_dim),
             ]
             .spacing(6),
         )
@@ -1698,8 +2043,8 @@ impl App {
         button(
             column![
                 photo,
-                text(a.name.clone()).size(14).width(SIZE),
-                text("Artist").size(12).color(c.fg_dim).width(SIZE),
+                card_text(a.name.clone(), 14.0, SIZE, c.fg),
+                card_text("Artist".into(), 12.0, SIZE, c.fg_dim),
             ]
             .spacing(6),
         )
@@ -2337,6 +2682,116 @@ fn window_size() -> (f32, f32) {
     if w > 0.0 { (w, h) } else { (1100.0, 720.0) }
 }
 
+/// Home rows built from your own listening, plus Last.fm suggestions.
+#[derive(Debug, Clone, Default)]
+struct ForYou {
+    on_repeat: Vec<Track>,
+    top_artists: Vec<ArtistSummary>,
+    /// Newest release from each of your top artists, newest first.
+    latest: Vec<AlbumSummary>,
+    /// Last.fm: artists similar to `similar_to` (one of your top artists).
+    similar_to: String,
+    similar: Vec<ArtistSummary>,
+    /// Last.fm: songs similar to `more_like` (one of your top songs).
+    more_like: String,
+    more_like_tracks: Vec<Track>,
+    lastfm_error: Option<String>,
+}
+
+async fn load_for_you(api: Api, lastfm_key: Option<String>) -> Result<ForYou, String> {
+    use futures_util::future::join_all;
+    let err = |e: anyhow::Error| format!("{e:#}");
+    let (tracks, artists) = tokio::join!(api.top_tracks("short_term", 20), api.top_artists("medium_term", 12));
+    let mut f = ForYou { on_repeat: tracks.map_err(err)?, top_artists: artists.map_err(err)?, ..ForYou::default() };
+
+    let releases = join_all(f.top_artists.iter().take(10).map(|a| api.latest_release(&a.id))).await;
+    let mut latest: Vec<AlbumSummary> = releases.into_iter().filter_map(|r| r.ok().flatten()).collect();
+    latest.sort_by(|a, b| b.released.cmp(&a.released));
+    latest.dedup_by(|a, b| a.id == b.id);
+    f.latest = latest;
+
+    let Some(key) = lastfm_key else { return Ok(f) };
+    // Rotate the seeds daily through your top 5, so the rows change.
+    let day = (now_ms() / 86_400_000) as usize;
+    if !f.top_artists.is_empty() {
+        let seed = f.top_artists[day % f.top_artists.len().min(5)].clone();
+        match lastfm::similar_artists(&key, &seed.name, 16).await {
+            Ok(names) => {
+                let found = join_all(names.iter().map(|n| api.find_artist(n))).await;
+                let mut seen = HashSet::from([seed.id.clone()]);
+                f.similar = found
+                    .into_iter()
+                    .filter_map(|r| r.ok().flatten())
+                    .filter(|a| seen.insert(a.id.clone()))
+                    .take(12)
+                    .collect();
+                f.similar_to = seed.name;
+            }
+            Err(e) => f.lastfm_error = Some(format!("{e:#}")),
+        }
+    }
+    if !f.on_repeat.is_empty() {
+        let seed = f.on_repeat[day % f.on_repeat.len().min(5)].clone();
+        let artist = seed.artist_refs.first().map_or(seed.artists.clone(), |a| a.name.clone());
+        match lastfm::similar_tracks(&key, &seed.name, &artist, 20).await {
+            Ok(pairs) => {
+                let found = join_all(pairs.iter().map(|(t, a)| api.find_track(t, a))).await;
+                let mut seen = HashSet::from([seed.uri.clone()]);
+                f.more_like_tracks = found
+                    .into_iter()
+                    .filter_map(|r| r.ok().flatten())
+                    .filter(|t| seen.insert(t.uri.clone()))
+                    .take(15)
+                    .collect();
+                f.more_like = seed.name;
+            }
+            Err(e) => f.lastfm_error = Some(format!("{e:#}")),
+        }
+    }
+    Ok(f)
+}
+
+/// One line of card text: shortened with "…" to fit `width`, and clipped as
+/// a safety net (iced has no built-in ellipsis).
+fn card_text<'a>(s: String, size: f32, width: f32, color: Color) -> Element<'a, Msg> {
+    container(text(ellipsize(&s, width, size)).size(size).color(color).wrapping(text::Wrapping::None))
+        .width(width)
+        .clip(true)
+        .into()
+}
+
+/// Cut `s` so it fits roughly `width` px at font `size`, ending in "…".
+/// Widths are estimates: wide (CJK) characters ~1 em, capitals ~0.68 em,
+/// narrow letters ~0.3 em, the rest ~0.55 em.
+fn ellipsize(s: &str, width: f32, size: f32) -> String {
+    let w = |ch: char| -> f32 {
+        let em = if ch as u32 >= 0x1100 && !ch.is_ascii() {
+            1.0
+        } else if "iljtfI.,:;'|!() ".contains(ch) {
+            0.3
+        } else if ch.is_uppercase() || "mwMW".contains(ch) {
+            0.68
+        } else {
+            0.55
+        };
+        em * size
+    };
+    if s.chars().map(w).sum::<f32>() <= width {
+        return s.to_string();
+    }
+    let budget = width - w('…');
+    let mut used = 0.0;
+    let mut out = String::new();
+    for ch in s.chars() {
+        used += w(ch);
+        if used > budget {
+            break;
+        }
+        out.push(ch);
+    }
+    format!("{}…", out.trim_end())
+}
+
 /// Identity of a home entry, for removing duplicates.
 fn entry_key(e: &HomeEntry) -> String {
     match e {
@@ -2448,8 +2903,11 @@ fn greeting() -> String {
 /// Artist page photo diameter in pixels.
 const ARTIST_PHOTO: f32 = 160.0;
 
+/// Sidebar cover size.
+const LIB_COVER: f32 = 44.0;
+
 /// Now-playing panel width, and how many upcoming songs it lists.
-const PANEL_W: f32 = 300.0;
+const PANEL_W: f32 = 340.0;
 /// Panel cover: the panel width minus its padding.
 const PANEL_COVER: f32 = PANEL_W - 32.0;
 const QUEUE_LEN: u32 = 20;
@@ -2504,6 +2962,7 @@ const COVER: f32 = 56.0;
 /// Control icons, embedded at build time (see assets/icons/README.md to swap them).
 struct Icons {
     back: svg::Handle,
+    library: svg::Handle,
     panel: svg::Handle,
     dj: svg::Handle,
     home: svg::Handle,
@@ -2521,6 +2980,7 @@ static ICONS: LazyLock<Icons> = LazyLock::new(|| {
     let h = |bytes: &'static [u8]| svg::Handle::from_memory(bytes);
     Icons {
         back: h(include_bytes!("../assets/icons/back.svg")),
+        library: h(include_bytes!("../assets/icons/library.svg")),
         panel: h(include_bytes!("../assets/icons/panel.svg")),
         dj: h(include_bytes!("../assets/icons/dj.svg")),
         home: h(include_bytes!("../assets/icons/home.svg")),

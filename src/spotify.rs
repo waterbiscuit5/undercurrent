@@ -23,6 +23,8 @@ const SCOPES: &[&str] = &[
     "user-modify-playback-state",
     // Home page: "Jump back in" and recents.
     "user-read-recently-played",
+    // Home page: On repeat, your top artists (and seeds for Last.fm).
+    "user-top-read",
 ];
 const API: &str = "https://api.spotify.com/v1";
 
@@ -32,6 +34,8 @@ pub struct Config {
     pub soloist_ws: Option<String>,
     /// Soloist's Spotify Connect name (default "Rustify").
     pub device_name: Option<String>,
+    /// Last.fm API key, for "Because you listen to…" rows (optional).
+    pub lastfm_api_key: Option<String>,
 }
 
 pub fn load_config() -> Result<Config> {
@@ -115,6 +119,9 @@ pub struct AlbumSummary {
     pub year: String,
     #[serde(default)]
     pub image_url: Option<String>,
+    /// Full release date ("2024", "2024-05" or "2024-05-17"), for sorting.
+    #[serde(default)]
+    pub released: String,
 }
 
 /// Something on the home page.
@@ -413,19 +420,66 @@ impl Api {
         Ok(SearchResults {
             tracks: items("tracks").iter().filter_map(parse_track).collect(),
             albums: items("albums").iter().filter_map(parse_album).collect(),
-            artists: items("artists")
-                .iter()
-                .filter_map(|a| {
-                    Some(ArtistSummary {
-                        id: a["id"].as_str()?.to_string(),
-                        name: a["name"].as_str()?.to_string(),
-                        image_url: pick_image(&a["images"], 150),
-                    })
-                })
-                .collect(),
+            artists: items("artists").iter().filter_map(parse_artist_summary).collect(),
             // Spotify returns null entries here sometimes; parse_playlist skips them.
             playlists: items("playlists").iter().filter_map(parse_playlist).collect(),
         })
+    }
+
+    /// Albums you've saved to your library, newest saved first.
+    pub async fn saved_albums(&self) -> Result<Vec<AlbumSummary>> {
+        let items = self.get_all(format!("{API}/me/albums?limit=50")).await?;
+        Ok(items.iter().filter_map(|i| parse_album(&i["album"])).collect())
+    }
+
+    /// Your most played songs; `range` is short_term (~4 weeks),
+    /// medium_term (~6 months) or long_term.
+    pub async fn top_tracks(&self, range: &str, limit: u32) -> Result<Vec<Track>> {
+        let r = self.get(&format!("{API}/me/top/tracks?time_range={range}&limit={limit}")).await?;
+        Ok(r["items"].as_array().into_iter().flatten().filter_map(parse_track).collect())
+    }
+
+    pub async fn top_artists(&self, range: &str, limit: u32) -> Result<Vec<ArtistSummary>> {
+        let r = self.get(&format!("{API}/me/top/artists?time_range={range}&limit={limit}")).await?;
+        Ok(r["items"].as_array().into_iter().flatten().filter_map(parse_artist_summary).collect())
+    }
+
+    /// An artist's newest album or single.
+    pub async fn latest_release(&self, artist_id: &str) -> Result<Option<AlbumSummary>> {
+        let r = self
+            .get(&format!("{API}/artists/{artist_id}/albums?include_groups=album,single&limit=10"))
+            .await?;
+        Ok(r["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(parse_album)
+            .max_by(|a, b| a.released.cmp(&b.released)))
+    }
+
+    /// Find an artist by name (for Last.fm suggestions): exact name match
+    /// among the first few results, else the first result.
+    pub async fn find_artist(&self, name: &str) -> Result<Option<ArtistSummary>> {
+        let url = reqwest::Url::parse_with_params(
+            &format!("{API}/search"),
+            &[("q", name), ("type", "artist"), ("limit", "5")],
+        )?;
+        let r = self.get(url.as_str()).await?;
+        let found: Vec<ArtistSummary> =
+            r["artists"]["items"].as_array().into_iter().flatten().filter_map(parse_artist_summary).collect();
+        let exact = found.iter().position(|a| a.name.eq_ignore_ascii_case(name));
+        Ok(exact.or((!found.is_empty()).then_some(0)).map(|i| found[i].clone()))
+    }
+
+    /// Find a song by title and artist (for Last.fm suggestions).
+    pub async fn find_track(&self, title: &str, artist: &str) -> Result<Option<Track>> {
+        let q = format!("track:\"{title}\" artist:\"{artist}\"");
+        let url = reqwest::Url::parse_with_params(
+            &format!("{API}/search"),
+            &[("q", q.as_str()), ("type", "track"), ("limit", "1")],
+        )?;
+        let r = self.get(url.as_str()).await?;
+        Ok(r["tracks"]["items"].as_array().and_then(|a| a.first()).and_then(parse_track))
     }
 
     pub async fn liked_tracks(&self) -> Result<Vec<Track>> {
@@ -555,6 +609,15 @@ fn parse_album(a: &Value) -> Option<AlbumSummary> {
         artists: join_names(&parse_refs(&a["artists"])),
         kind: a["album_type"].as_str().unwrap_or("album").to_string(),
         year: a["release_date"].as_str().unwrap_or_default().chars().take(4).collect(),
+        image_url: pick_image(&a["images"], 150),
+        released: a["release_date"].as_str().unwrap_or_default().to_string(),
+    })
+}
+
+fn parse_artist_summary(a: &Value) -> Option<ArtistSummary> {
+    Some(ArtistSummary {
+        id: a["id"].as_str()?.to_string(),
+        name: a["name"].as_str()?.to_string(),
         image_url: pick_image(&a["images"], 150),
     })
 }

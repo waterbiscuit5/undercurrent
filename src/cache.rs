@@ -5,7 +5,7 @@ use std::{collections::HashMap, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::spotify::{HomeEntry, Playlist, Track};
+use crate::spotify::{AlbumSummary, HomeEntry, Playlist, Track};
 
 /// Bump when the format changes incompatibly; older caches are then ignored.
 const VERSION: u32 = 1;
@@ -28,6 +28,9 @@ pub struct Library {
     /// Recent searches, newest first.
     #[serde(default)]
     pub searches: Vec<String>,
+    /// Albums saved to your library.
+    #[serde(default)]
+    pub albums: Vec<AlbumSummary>,
 }
 
 fn path() -> Option<PathBuf> {
