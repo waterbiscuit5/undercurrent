@@ -34,12 +34,12 @@ Library actions
 - [x] Right-click menu on songs: play, add to queue, go to album/artist, add to playlist, copy link
 
 Ideas not started
-- Mouse back button
+- [x] Mouse back button (side button = Back)
 
 Nice to have
 - [x] Keyboard shortcuts: Space play/pause, Ctrl+F search, Alt+← back (arrow-key seeking not done)
 - [x] Cache the library on disk for instant startup (~/.cache/rustify/library.json), refresh in background
-- Devices picker like Spotify's (send to phone/speaker) (maybe). Possible: Web API lists devices and can
+- Devices picker like Spotify's (send to phone/speaker) (still maybe, 2026-12-05: sounds scary, not now). Possible: Web API lists devices and can
   transfer playback (scopes already granted). Catch: when playing elsewhere, Soloist isn't playing, so the
   player bar has to follow the Web API's player state instead of Soloist's events
 
@@ -76,9 +76,34 @@ Skipped for now
 - Arrow-key seeking (user doesn't want it, 2026-12-05)
 - Lyrics (rarely used; would need an unofficial source)
 
-## Maybe: publish on GitHub
-Only if it turns out good. Things to sort out first:
-- Package as a Flatpak (user wants this, 2026-12-04). Permissions: network (Spotify + Soloist on localhost),
+## Publish (user wants to, maybe soon; decided 2026-12-05)
+Order: name (later, not urgent) → in-app setup screen → Soloist handling → packages → history cleanup.
+
+- Setup screen (wanted): first-run onboarding instead of hand-writing config.toml. Steps: Premium check,
+  create your own Spotify developer app + paste Client ID (redirect URI shown to copy), Soloist API key,
+  get Soloist, sign in. Re-shown when something is missing (no Soloist, expired build, bad key)
+- Soloist rules (checked 2026-12-05, developer.spotify.com/documentation/soloist/reference/downloads-and-updates):
+  - "Do not redistribute Spotify Soloist archives or binaries directly. Link users to this page instead."
+  - Automatic/programmatic downloads: NOT addressed either way. No auto-update mechanism or documented
+    "latest" URL (the file names are unversioned, e.g. soloist_release_x86_64.tar.gz)
+  - Each user generates their own API key; the key's account must have Premium. Builds expire 90 days
+    after build date (expired builds exit with code 10; `soloist --version` shows the build time)
+  - Builds: Linux x86_64/arm64/arm32, Apple Silicon Mac, Windows x86_64. No Intel Mac, no Windows ARM
+  - Safest plan: setup screen links to the official downloads page; user downloads it, Rustify finds it
+    (or user picks the file). Optional "Download it for me" button fetching from Spotify's own CDN (never
+    rehosted; Spotifast-Soloist does this) is a grey area. Could ask on github.com/spotify/soloist/issues.
+    Rustify should warn ~2 weeks before expiry and link the page again
+  - Not yet read: developer.spotify.com/terms, /policy, /compliance-tips (may have branding/user rules)
+- Packages: Flatpak AND native apps for Windows, macOS (Apple Silicon only, matching Soloist) and Linux
+  (user, 2026-12-05). Cross-platform gaps to fill:
+  - Media keys: MPRIS is Linux-only. Windows needs SMTC, macOS MPNowPlayingInfoCenter (souvlaki crate covers all three)
+  - Theme: noctalia.css is this machine only; others need a built-in default theme (maybe follow system dark/light)
+  - Soloist runs as a systemd user service here; elsewhere Rustify must start/stop it itself
+  - Paths: dirs crate already handles config/cache per OS
+- Name: note there's already an unrelated "rustify" Spotify client on GitHub (ItsSKYT/rustify, GPUI). Another reason to rename
+
+Older notes:
+- Package as a Flatpak (user wants this, 2026-12-04; superseded by the Publish list above). Permissions: network (Spotify + Soloist on localhost),
   --own-name=org.mpris.MediaPlayer2.rustify (media keys), read ~/.config/gtk-4.0/noctalia.css (theme).
   Soloist can't be bundled (closed source, no redistribution). Preferred plan: Rustify downloads it itself
   on first run from Spotify's CDN (https://soloist-builds.spotifycdn.com/soloist_release_x86_64.tar.gz,

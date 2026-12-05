@@ -3089,6 +3089,10 @@ fn track_pointer(ev: iced::Event, _: iced::event::Status, _: iced::window::Id) -
             WIN_W.store(size.width.to_bits(), Ordering::Relaxed);
             WIN_H.store(size.height.to_bits(), Ordering::Relaxed);
         }
+        // The mouse's side "back" button goes back a page, like Alt+←.
+        iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Back)) => {
+            return Some(Msg::Back);
+        }
         _ => {}
     }
     None
