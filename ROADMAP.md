@@ -1,14 +1,14 @@
-# Rustify roadmap
+# Undercurrent roadmap
 
 ## Now
-- [x] Step 1: sign in (OAuth, token cached in `~/.cache/rustify/`) and play one song
+- [x] Step 1: sign in (OAuth, token cached in `~/.cache/undercurrent/`) and play one song
   - Audio: Spotify Soloist (official headless player), systemd user service `soloist.service`, WebSocket API on 127.0.0.1:24879
   - librespot was dropped: Spotify refuses its audio keys for this account (librespot issue #1649)
 - [x] Step 2: iced window: sidebar (Liked Songs + playlists), track list, click to play
 - [x] Step 2b: player bar (pause/skip/progress, live via a persistent Soloist connection); clicking a track should continue through the playlist; album art
 - [x] Step 3: Noctalia-ish theme; replace the font-character control symbols (⏮ ⏸ ⏭) with real SVG icons (pause currently sits slightly off-centre)
-- [x] Step 4: system media integration (MPRIS): keyboard media keys + headphone buttons (play/pause/skip), now playing in the top bar and the desktop Spotify widget. Soloist doesn't register as a media player itself, so Rustify has to
-  - Undecided: a small background part so media keys work with the window closed. Probably unneeded, since Rustify will live in the Hyprland scratchpad (always running, just hidden)
+- [x] Step 4: system media integration (MPRIS): keyboard media keys + headphone buttons (play/pause/skip), now playing in the top bar and the desktop Spotify widget. Soloist doesn't register as a media player itself, so Undercurrent has to
+  - Undecided: a small background part so media keys work with the window closed. Probably unneeded, since Undercurrent will live in the Hyprland scratchpad (always running, just hidden)
 
 ## Feel like normal Spotify (brainstorm 2026-12-04)
 Navigation
@@ -38,13 +38,13 @@ Ideas not started
 
 Nice to have
 - [x] Keyboard shortcuts: Space play/pause, Ctrl+F search, Alt+← back (arrow-key seeking not done)
-- [x] Cache the library on disk for instant startup (~/.cache/rustify/library.json), refresh in background
+- [x] Cache the library on disk for instant startup (~/.cache/undercurrent/library.json), refresh in background
 - Devices picker like Spotify's (send to phone/speaker) (still maybe, 2026-12-05: sounds scary, not now). Possible: Web API lists devices and can
   transfer playback (scopes already granted). Catch: when playing elsewhere, Soloist isn't playing, so the
   player bar has to follow the Web API's player state instead of Soloist's events
 
 Home page: [x] built 2026-12-04 (greeting, 4×2 shortcut grid, Recents row, home button, cached)
-- [x] Recents also from Rustify's own play history (Spotify's misses albums)
+- [x] Recents also from Undercurrent's own play history (Spotify's misses albums)
 - [x] On repeat, Your top artists, Latest from your artists, Forgotten favourites
 - [x] Last.fm "Because you listen to" / "More like" rows (needs lastfm_api_key in config)
 - Sections the user wants: your playlists, "Jump back in" (recent playlists/albums, from the
@@ -80,7 +80,7 @@ Skipped for now
 Order: name (later, not urgent) → in-app setup screen → Soloist handling → packages → history cleanup.
 
 First release (user aims for 2026-12-05 evening): Linux, build from source. Checklist:
-- [ ] Pick a name; rename crate, window app_id, launcher, config/cache folders
+- [x] Pick a name: Undercurrent (crate, binary, app_id, MPRIS name, launcher, config/cache folders renamed)
 - [ ] Rewrite all commits' author email to the GitHub no-reply address BEFORE the first push
 - [ ] README: what it is + screenshot, Premium needed, own Spotify dev app/Client ID (redirect
       http://127.0.0.1:8888/callback), Soloist + API key (link the official downloads page, 90-day expiry),
@@ -101,10 +101,10 @@ First release (user aims for 2026-12-05 evening): Linux, build from source. Chec
   - Each user generates their own API key; the key's account must have Premium. Builds expire 90 days
     after build date (expired builds exit with code 10; `soloist --version` shows the build time)
   - Builds: Linux x86_64/arm64/arm32, Apple Silicon Mac, Windows x86_64. No Intel Mac, no Windows ARM
-  - Safest plan: setup screen links to the official downloads page; user downloads it, Rustify finds it
+  - Safest plan: setup screen links to the official downloads page; user downloads it, Undercurrent finds it
     (or user picks the file). Optional "Download it for me" button fetching from Spotify's own CDN (never
     rehosted; Spotifast-Soloist does this) is a grey area. Could ask on github.com/spotify/soloist/issues.
-    Rustify should warn ~2 weeks before expiry and link the page again
+    Undercurrent should warn ~2 weeks before expiry and link the page again
   - Not yet read: developer.spotify.com/terms, /policy, /compliance-tips (may have branding/user rules)
 - Packages: Flatpak AND native apps for Windows, macOS (Apple Silicon only, matching Soloist) and Linux
   (user, 2026-12-05). Cross-platform gaps to fill:
@@ -113,14 +113,16 @@ First release (user aims for 2026-12-05 evening): Linux, build from source. Chec
   - [ ] Built-in default theme: colours come from noctalia.css, which only exists on this machine.
     Everyone else needs a default theme (maybe follow the system's dark/light setting); keep reading
     noctalia.css when it's there
-  - Soloist runs as a systemd user service here; elsewhere Rustify must start/stop it itself
+  - Soloist runs as a systemd user service here; elsewhere Undercurrent must start/stop it itself
   - Paths: dirs crate already handles config/cache per OS
-- Name: note there's already an unrelated "rustify" Spotify client on GitHub (ItsSKYT/rustify, GPUI). Another reason to rename
+- [x] Name: renamed Rustify → Undercurrent (2026-12-05): background music, always running underneath. Free on crates.io;
+  no other Spotify client on GitHub uses it. (Reasons: an unrelated "rustify" Spotify client appeared on GitHub on 2026-12-02,
+  `rustify` is taken on crates.io, and "-ify" sits close to Spotify's trademark)
 
 Older notes:
 - Package as a Flatpak (user wants this, 2026-12-04; superseded by the Publish list above). Permissions: network (Spotify + Soloist on localhost),
-  --own-name=org.mpris.MediaPlayer2.rustify (media keys), read ~/.config/gtk-4.0/noctalia.css (theme).
-  Soloist can't be bundled (closed source, no redistribution). Preferred plan: Rustify downloads it itself
+  --own-name=org.mpris.MediaPlayer2.undercurrent (media keys), read ~/.config/gtk-4.0/noctalia.css (theme).
+  Soloist can't be bundled (closed source, no redistribution). Preferred plan: Undercurrent downloads it itself
   on first run from Spotify's CDN (https://soloist-builds.spotifycdn.com/soloist_release_x86_64.tar.gz,
   the same URL the AUR package uses), stores it in its app data, starts it itself (no systemd unit), and
   re-downloads when the 90-day build nears expiry. Alternative: Flathub extra-data (like the Spotify
@@ -129,7 +131,6 @@ Older notes:
   Premium, a Soloist API key and their own Spotify developer app (onboarding flow in-app)
 - Users need Premium + their own Soloist API key (Soloist binaries can't be redistributed; point to the AUR/official download)
 - Each user brings their own Client ID (dev-mode apps only allow a few approved accounts); README explains the setup
-- Name: `rustify` is already taken on crates.io (unrelated library), and "-ify" sits close to Spotify's trademark. Consider renaming
 - No Spotify logo or branding
 - Licence: MIT (librespot, iced, rspotify are all permissively licensed)
 - Clean up code and history (early commits use my real email; rewrite to the GitHub no-reply before pushing)

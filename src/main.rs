@@ -1,7 +1,7 @@
-//! Rustify: a lightweight Spotify interface.
+//! Undercurrent: a lightweight Spotify interface.
 //!
 //! Audio comes from Spotify Soloist (official headless player, running as a
-//! systemd user service). Rustify reads your library through the Web API,
+//! systemd user service). Undercurrent reads your library through the Web API,
 //! keeps a live connection to Soloist for the player bar, and tells it what to play.
 
 mod cache;
@@ -39,18 +39,18 @@ use spotify::{
 };
 
 fn main() -> iced::Result {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("rustify=info"))
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("undercurrent=info"))
         .init();
 
     iced::application(App::boot, App::update, App::view)
-        .title("Rustify")
+        .title("Undercurrent")
         .theme(|app: &App| app.colors.theme())
         .subscription(App::subscription)
         .window(iced::window::Settings {
             size: iced::Size::new(1100.0, 720.0),
-            // Matches rustify.desktop, so launchers and Hyprland rules can find the window.
+            // Matches undercurrent.desktop, so launchers and Hyprland rules can find the window.
             platform_specific: iced::window::settings::PlatformSpecific {
-                application_id: "rustify".into(),
+                application_id: "undercurrent".into(),
                 ..Default::default()
             },
             ..Default::default()
@@ -58,7 +58,7 @@ fn main() -> iced::Result {
         .run()
 }
 
-/// A list of tracks Rustify can show and play from.
+/// A list of tracks Undercurrent can show and play from.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Source {
     Liked,
@@ -427,7 +427,7 @@ impl App {
             ws_url: cfg
                 .soloist_ws
                 .unwrap_or_else(|| soloist::DEFAULT_WS.to_string()),
-            device_name: cfg.device_name.unwrap_or_else(|| "Rustify".to_string()),
+            device_name: cfg.device_name.unwrap_or_else(|| "Undercurrent".to_string()),
             lastfm_key: cfg.lastfm_api_key.filter(|k| !k.trim().is_empty()),
             status: "Signing in…".into(),
             colors: theme::load().unwrap_or_default(),
@@ -1040,7 +1040,7 @@ impl App {
                     }
                     Some("auth_state") if v["logged_in"] == false => {
                         self.status =
-                            "Soloist isn't logged in; pick \"Rustify\" once from the Spotify app".into();
+                            "Soloist isn't logged in; pick \"Undercurrent\" once from the Spotify app".into();
                     }
                     Some("queue_changed") => {
                         self.queue = v["upcoming"]
@@ -1470,7 +1470,7 @@ impl App {
         rows
     }
 
-    /// Recents: what Rustify saw you play, then Spotify's history, no repeats.
+    /// Recents: what Undercurrent saw you play, then Spotify's history, no repeats.
     fn recents(&self) -> Vec<HomeEntry> {
         let mut out: Vec<HomeEntry> = Vec::new();
         for e in self.played.iter().chain(self.home.iter()) {
@@ -3309,7 +3309,7 @@ fn top_image(r: &SearchResults, top: Top) -> Option<String> {
 /// Widget id of the search box (Ctrl+F focuses it).
 const SEARCH_ID: &str = "search";
 
-/// Download an image, keeping a copy in ~/.cache/rustify/images so it shows
+/// Download an image, keeping a copy in ~/.cache/undercurrent/images so it shows
 /// instantly next time. (Spotify image URLs end in a unique id, so that's the
 /// file name; the content behind a URL never changes.)
 async fn fetch_image(url: String) -> Result<image::Handle, String> {
@@ -3337,7 +3337,7 @@ async fn fetch_image(url: String) -> Result<image::Handle, String> {
 }
 
 fn image_cache_dir() -> Option<std::path::PathBuf> {
-    dirs::cache_dir().map(|d| d.join("rustify/images"))
+    dirs::cache_dir().map(|d| d.join("undercurrent/images"))
 }
 
 /// Keep the image cache under ~100 MB by deleting the least recently written

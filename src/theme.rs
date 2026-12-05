@@ -2,7 +2,7 @@
 //!
 //! Noctalia generates a palette from the wallpaper and writes it, among other
 //! places, to ~/.config/gtk-4.0/noctalia.css as `@define-color name #rrggbb;`.
-//! We read that file and re-read it when it changes, so Rustify follows
+//! We read that file and re-read it when it changes, so Undercurrent follows
 //! wallpaper changes live. Without it we fall back to a built-in dark theme.
 
 use std::{path::PathBuf, time::SystemTime};
@@ -40,7 +40,7 @@ impl Colors {
 }
 
 impl Default for Colors {
-    /// Fallback: Tokyo Night's colours, what Rustify used before theming.
+    /// Fallback: Tokyo Night's colours, what Undercurrent used before theming.
     fn default() -> Self {
         let p = Theme::TokyoNight.palette();
         Self {
