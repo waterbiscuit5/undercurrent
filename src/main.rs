@@ -112,6 +112,8 @@ enum Msg {
     ArtistLoaded(String, Result<Artist, String>),
     SearchLoaded(String, Result<SearchResults, String>),
     SearchInput(String),
+    /// The X in the search bar: empty it and go back to recent searches.
+    ClearSearch,
     SearchSubmit,
     /// Run a recent search again.
     SearchAgain(String),
@@ -717,6 +719,14 @@ impl App {
                 }
             }
             Msg::SearchInput(s) => self.search_input = s,
+            Msg::ClearSearch => {
+                self.search_input.clear();
+                let focus = iced::widget::operation::focus(Id::new(SEARCH_ID));
+                if matches!(self.current(), View::Search(q) if !q.is_empty()) {
+                    return Task::batch([self.navigate(View::Search(String::new())), focus]);
+                }
+                return focus;
+            }
             Msg::SearchSubmit => {
                 let q = self.search_input.trim().to_string();
                 if !q.is_empty() {
@@ -1467,13 +1477,15 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Msg> {
-        let mut body = row![self.sidebar(), rule::vertical(1), self.page()].height(Length::Fill);
-        if let Some(panel) = self.now_panel() {
-            body = body.push(rule::vertical(1)).push(panel);
-        }
-        let mut layout = column![self.top_bar(), body];
+        // The sidebar and now-playing panel run the full height of the window;
+        // the top bar (home + search) sits over the middle column only.
+        let mut middle = column![self.top_bar(), self.page()].height(Length::Fill);
         if !self.status.is_empty() {
-            layout = layout.push(container(text(&self.status).size(12)).padding([4, 12]));
+            middle = middle.push(container(text(&self.status).size(12)).padding([4, 12]));
+        }
+        let mut layout = row![self.sidebar(), rule::vertical(1), middle].height(Length::Fill);
+        if let Some(panel) = self.now_panel() {
+            layout = layout.push(rule::vertical(1)).push(panel);
         }
         // A soft light glow from the top of the window, fading out about a
         // third of the way down (like Spotify's).
@@ -1583,11 +1595,23 @@ impl App {
                 .on_press(Msg::Navigate(View::Search(String::new()))),
                 input
             ]
+            // X to clear, only when there's something to clear.
+            .push((!self.search_input.is_empty()).then(|| {
+                button(
+                    svg(ICONS.close.clone())
+                        .width(16)
+                        .height(16)
+                        .style(move |_, _| svg::Style { color: Some(c.fg_dim) }),
+                )
+                .padding(4)
+                .style(hover_row(c, false))
+                .on_press(Msg::ClearSearch)
+            }))
                 .spacing(6)
                 .align_y(Alignment::Center),
         )
         .padding([0, 14])
-        .max_width(520)
+        .width(SEARCH_W)
         .style(move |_| container::Style {
             background: Some(c.surface.into()),
             border: iced::Border {
@@ -1598,9 +1622,9 @@ impl App {
             ..container::Style::default()
         });
         let on_home = *self.current() == View::Home;
-        let home = button(icon(&ICONS.home, 20.0, if on_home { c.fg } else { c.fg_dim }))
-            .width(44)
-            .height(44)
+        let home = button(icon(&ICONS.home, 22.0, if on_home { c.fg } else { c.fg_dim }))
+            .width(48)
+            .height(48)
             .padding(0)
             .style(move |_, status| button::Style {
                 background: Some(
@@ -1610,7 +1634,7 @@ impl App {
                     }
                     .into(),
                 ),
-                border: iced::Border { radius: 22.0.into(), ..Default::default() },
+                border: iced::Border { radius: 24.0.into(), ..Default::default() },
                 ..button::Style::default()
             })
             .on_press(Msg::Navigate(View::Home));
@@ -3089,6 +3113,8 @@ fn thumb_url(url: &str) -> String {
 }
 
 /// Home grid tile height (and its cover size) and Recents card cover size.
+/// Width of the search pill in the top bar.
+const SEARCH_W: f32 = 440.0;
 /// Space around page content.
 const PAGE_PAD: f32 = 20.0;
 const TILE: f32 = 56.0;
@@ -3206,6 +3232,7 @@ struct Icons {
     dj: svg::Handle,
     home: svg::Handle,
     search: svg::Handle,
+    close: svg::Handle,
     play: svg::Handle,
     pause: svg::Handle,
     prev: svg::Handle,
@@ -3224,6 +3251,7 @@ static ICONS: LazyLock<Icons> = LazyLock::new(|| {
         dj: h(include_bytes!("../assets/icons/dj.svg")),
         home: h(include_bytes!("../assets/icons/home.svg")),
         search: h(include_bytes!("../assets/icons/search.svg")),
+        close: h(include_bytes!("../assets/icons/close.svg")),
         play: h(include_bytes!("../assets/icons/play.svg")),
         pause: h(include_bytes!("../assets/icons/pause.svg")),
         prev: h(include_bytes!("../assets/icons/prev.svg")),
