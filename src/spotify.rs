@@ -26,6 +26,10 @@ const SCOPES: &[&str] = &[
     "user-read-recently-played",
     // Home page: On repeat, your top artists (and seeds for Last.fm).
     "user-top-read",
+    // The ♥ button (save/remove songs) and adding songs to your playlists.
+    "user-library-modify",
+    "playlist-modify-public",
+    "playlist-modify-private",
 ];
 const API: &str = "https://api.spotify.com/v1";
 
@@ -97,6 +101,11 @@ pub struct Playlist {
     pub uri: String,
     #[serde(default)]
     pub owner: String,
+    /// Owner's user id, to tell which playlists you can add songs to.
+    #[serde(default)]
+    pub owner_id: String,
+    #[serde(default)]
+    pub collaborative: bool,
     #[serde(default)]
     pub image_url: Option<String>,
 }
@@ -261,13 +270,25 @@ impl Api {
 
     async fn get(&self, url: &str) -> Result<Value> {
         let key = endpoint_key(url);
-        if let Some(until) = self.blocked.lock().unwrap().get(&key)
+        self.not_blocked(&key)?;
+        let token = self.access_token().await?;
+        let resp = self.http.get(url).bearer_auth(token).send().await?;
+        Ok(self.check(resp, key).await?.json().await?)
+    }
+
+    /// Refuse early if this endpoint is still rate-limited.
+    fn not_blocked(&self, key: &str) -> Result<()> {
+        if let Some(until) = self.blocked.lock().unwrap().get(key)
             && let Some(left) = until.checked_duration_since(Instant::now())
         {
             anyhow::bail!("Spotify is rate-limiting this ({key}) for another {}", fmt_wait(left));
         }
-        let token = self.access_token().await?;
-        let resp = self.http.get(url).bearer_auth(token).send().await?;
+        Ok(())
+    }
+
+    /// Note a 429's Retry-After, and turn error statuses into errors that
+    /// include Spotify's own message.
+    async fn check(&self, resp: reqwest::Response, key: String) -> Result<reqwest::Response> {
         if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
             let secs = resp
                 .headers()
@@ -280,7 +301,13 @@ impl Api {
             log::warn!("rate limited on {key} for {}", fmt_wait(wait));
             anyhow::bail!("Spotify is rate-limiting this ({key}) for another {}", fmt_wait(wait));
         }
-        Ok(resp.error_for_status()?.json().await?)
+        let status = resp.status();
+        if !status.is_success() {
+            let body: Value = resp.json().await.unwrap_or_default();
+            let msg = body["error"]["message"].as_str().unwrap_or("no details");
+            anyhow::bail!("{status} on {key}: {msg}");
+        }
+        Ok(resp)
     }
 
     /// Follow Spotify's `next` links and collect every page's items.
@@ -555,6 +582,42 @@ impl Api {
         Ok(r["tracks"]["items"].as_array().and_then(|a| a.first()).and_then(parse_track))
     }
 
+    /// Your Spotify user id (to know which playlists are yours).
+    pub async fn user_id(&self) -> Result<String> {
+        let me = self.get(&format!("{API}/me")).await?;
+        me["id"].as_str().map(str::to_string).context("no id in /me")
+    }
+
+    /// Like (save) or unlike a song. Since February 2026 this is one
+    /// `/me/library` endpoint taking URIs (the old `/me/tracks` PUT/DELETE is gone).
+    pub async fn set_liked(&self, uri: &str, liked: bool) -> Result<()> {
+        let url = format!("{API}/me/library?uris={}", uri.replace(':', "%3A"));
+        let key = endpoint_key(&url);
+        self.not_blocked(&key)?;
+        let token = self.access_token().await?;
+        let req = if liked { self.http.put(&url) } else { self.http.delete(&url) };
+        let resp = req.bearer_auth(token).send().await?;
+        self.check(resp, key).await?;
+        Ok(())
+    }
+
+    /// Add a song to the end of a playlist (`/items`, not the removed `/tracks`).
+    pub async fn add_to_playlist(&self, playlist_id: &str, uri: &str) -> Result<()> {
+        let url = format!("{API}/playlists/{playlist_id}/items");
+        let key = endpoint_key(&url);
+        self.not_blocked(&key)?;
+        let token = self.access_token().await?;
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(token)
+            .json(&serde_json::json!({ "uris": [uri] }))
+            .send()
+            .await?;
+        self.check(resp, key).await?;
+        Ok(())
+    }
+
     pub async fn liked_tracks(&self) -> Result<Vec<Track>> {
         let items = self.get_all(format!("{API}/me/tracks?limit=50")).await?;
         Ok(items.iter().filter_map(|i| parse_track(&i["track"])).collect())
@@ -701,6 +764,8 @@ fn parse_playlist(p: &Value) -> Option<Playlist> {
         name: p["name"].as_str().unwrap_or("Untitled").to_string(),
         uri: p["uri"].as_str()?.to_string(),
         owner: p["owner"]["display_name"].as_str().unwrap_or_default().to_string(),
+        owner_id: p["owner"]["id"].as_str().unwrap_or_default().to_string(),
+        collaborative: p["collaborative"].as_bool().unwrap_or(false),
         image_url: pick_image(&p["images"], 150),
     })
 }

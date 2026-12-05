@@ -25,10 +25,13 @@ Now playing
   cover's colour. The bar's thumbnail hides while the panel is open
 
 Library actions
-- Add to playlist (needs playlist-modify scopes → one re-consent)
-- Like/unlike songs (♥) (needs user-library-modify) (wanted). MUST be its own one-click ♥ button,
-  separate from add-to-playlist. Don't merge them like Spotify's current "+"/save button
-- [x] Right-click menu on songs: play, add to queue, go to album/artist, copy link (add to playlist: not yet)
+- [x] Add to playlist: right-click → "Add to playlist…", or the + in the player bar. Picker lists your own and
+  collaborative playlists; ticks ones that already have the song (clicking those doesn't add a duplicate).
+  API: POST /playlists/{id}/items (the old /tracks is gone)
+- [x] Like/unlike songs (♥): its own one-click button on every song row and in the player bar, separate
+  from add-to-playlist. API: PUT/DELETE /me/library?uris=… (Feb 2026 replacement for /me/tracks).
+  Liked state comes from the loaded Liked Songs list, so no extra "contains" requests
+- [x] Right-click menu on songs: play, add to queue, go to album/artist, add to playlist, copy link
 
 Ideas not started
 - Mouse back button

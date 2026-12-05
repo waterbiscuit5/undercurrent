@@ -90,6 +90,14 @@ enum MenuAction {
     AddToQueue(String), // track uri
     Go(View),
     CopyLink(String), // track uri
+    /// Open the playlist picker for the menu's song.
+    AddToPlaylist(Source, usize),
+}
+
+/// The "Add to playlist" picker: the song, and where to show it.
+struct Picker {
+    track: Track,
+    at: Point,
 }
 
 /// An open right-click menu: the song it's for and where it was opened.
@@ -125,6 +133,18 @@ enum Msg {
     CloseMenu,
     /// A menu choice (the menu closes after any of these).
     MenuAction(MenuAction),
+    /// ♥ on a song row, and on the player bar's current song.
+    ToggleLike(Source, usize),
+    ToggleLikeNow,
+    /// Spotify answered a like/unlike: the song and whether it's now liked.
+    LikeDone(Track, bool, Result<(), String>),
+    /// The player bar's +: pick a playlist for the current song.
+    OpenPickerNow,
+    ClosePicker,
+    /// Picked a playlist (by id) in the picker.
+    AddToPlaylist(String),
+    AddedToPlaylist(String, Track, Result<(), String>),
+    UserId(Result<String, String>),
     /// Clicked a track: play it and carry on through its list.
     PlayTrack(Source, usize),
     /// Web API couldn't start it in context; fall back to just this track.
@@ -345,6 +365,11 @@ struct App {
     images_pending: HashSet<String>,
     search_input: String,
     menu: Option<Menu>,
+    picker: Option<Picker>,
+    /// Liked Songs as a set, for the ♥ buttons (kept in step with the list).
+    liked: HashSet<String>,
+    /// Your Spotify user id (which playlists you can add to).
+    user_id: Option<String>,
     now: NowPlaying,
     cover: Option<(String, image::Handle)>,
     /// Upcoming songs (from Soloist's queue_changed).
@@ -412,6 +437,7 @@ impl App {
         if let Some(lib) = cache::load() {
             app.set_playlists(lib.playlists);
             if let Some(liked) = lib.liked {
+                app.liked = liked.iter().map(|t| t.uri.clone()).collect();
                 app.tracks.insert(Source::Liked, liked);
             }
             for (id, t) in lib.playlist_tracks {
@@ -581,6 +607,7 @@ impl App {
                 self.api = Some(api.clone());
                 self.status = "Loading your library…".into();
                 let albums_api = api.clone();
+                let id_api = api.clone();
                 let playlists = Task::perform(
                     async move { api.playlists().await.map_err(|e| format!("{e:#}")) },
                     Msg::PlaylistsLoaded,
@@ -590,7 +617,12 @@ impl App {
                     async move { albums_api.saved_albums().await.map_err(|e| format!("{e:#}")) },
                     Msg::SavedAlbumsLoaded,
                 );
-                let mut tasks = vec![playlists, albums, self.ensure_loaded(&View::Tracks(Source::Liked))];
+                let user_id = Task::perform(
+                    async move { id_api.user_id().await.map_err(|e| format!("{e:#}")) },
+                    Msg::UserId,
+                );
+                let mut tasks =
+                    vec![playlists, albums, user_id, self.ensure_loaded(&View::Tracks(Source::Liked))];
                 tasks.push(self.ensure_loaded(&self.current().clone()));
                 return Task::batch(tasks);
             }
@@ -655,6 +687,9 @@ impl App {
                 match result {
                     Ok(t) => {
                         self.fresh.insert(source.clone());
+                        if source == Source::Liked {
+                            self.liked = t.iter().map(|t| t.uri.clone()).collect();
+                        }
                         self.tracks.insert(source.clone(), t);
                         if matches!(source, Source::Liked | Source::Playlist(_)) {
                             self.save_cache();
@@ -764,6 +799,11 @@ impl App {
                         None => self.status = "Not connected to Soloist".into(),
                     },
                     MenuAction::Go(view) => return self.navigate(view),
+                    MenuAction::AddToPlaylist(source, index) => {
+                        if let Some(t) = self.tracks.get(&source).and_then(|l| l.get(index)) {
+                            self.picker = Some(Picker { track: t.clone(), at: cursor_position() });
+                        }
+                    }
                     MenuAction::CopyLink(uri) => {
                         let id = uri.rsplit(':').next().unwrap_or_default();
                         self.status = "Link copied".into();
@@ -771,6 +811,65 @@ impl App {
                     }
                 }
             }
+            Msg::ToggleLike(source, index) => {
+                if let Some(t) = self.tracks.get(&source).and_then(|l| l.get(index)).cloned() {
+                    return self.toggle_like(t);
+                }
+            }
+            Msg::ToggleLikeNow => {
+                if let Some(t) = self.now_track() {
+                    return self.toggle_like(t);
+                }
+            }
+            Msg::LikeDone(t, liked, Ok(())) => {
+                self.status = if liked { "Added to Liked Songs" } else { "Removed from Liked Songs" }.into();
+                self.save_cache();
+                log::info!("{} {}", if liked { "liked" } else { "unliked" }, t.uri);
+            }
+            Msg::LikeDone(t, liked, Err(e)) => {
+                // Undo what the button already showed.
+                self.mark_liked(&t, !liked);
+                self.status = format!("Couldn't {} it: {e}", if liked { "like" } else { "unlike" });
+            }
+            Msg::OpenPickerNow => {
+                if let Some(t) = self.now_track() {
+                    self.picker = Some(Picker { track: t, at: cursor_position() });
+                }
+            }
+            Msg::ClosePicker => self.picker = None,
+            Msg::AddToPlaylist(id) => {
+                let Some(p) = self.picker.take() else { return Task::none() };
+                let name = self.known_playlists.get(&id).map_or("the playlist".into(), |p| p.name.clone());
+                if self.in_playlist(&id, &p.track.uri) {
+                    self.status = format!("Already in {name}");
+                    return Task::none();
+                }
+                let Some(api) = self.api.clone() else { return Task::none() };
+                self.status = format!("Adding to {name}…");
+                let uri = p.track.uri.clone();
+                return Task::perform(
+                    {
+                        let id = id.clone();
+                        async move { api.add_to_playlist(&id, &uri).await.map_err(|e| format!("{e:#}")) }
+                    },
+                    move |r| Msg::AddedToPlaylist(id.clone(), p.track.clone(), r),
+                );
+            }
+            Msg::AddedToPlaylist(id, t, result) => {
+                let name = self.known_playlists.get(&id).map_or("the playlist".into(), |p| p.name.clone());
+                match result {
+                    Ok(()) => {
+                        self.status = format!("Added to {name}");
+                        if let Some(list) = self.tracks.get_mut(&Source::Playlist(id)) {
+                            list.push(t);
+                            self.save_cache();
+                        }
+                    }
+                    Err(e) => self.status = format!("Couldn't add to {name}: {e}"),
+                }
+            }
+            Msg::UserId(Ok(id)) => self.user_id = Some(id),
+            Msg::UserId(Err(e)) => log::warn!("user id: {e}"),
             Msg::PlayTrack(source, index) => return self.play_track(source, index),
             Msg::PlayTrackFailed(uri, e) => {
                 log::warn!("Web API play failed: {e}");
@@ -1077,6 +1176,63 @@ impl App {
     }
 
     /// Take new home entries; their playlists become known (for page titles).
+    /// Like or unlike a song: the ♥ changes at once, and changes back if
+    /// Spotify refuses.
+    fn toggle_like(&mut self, t: Track) -> Task<Msg> {
+        let Some(api) = self.api.clone() else { return Task::none() };
+        let like = !self.liked.contains(&t.uri);
+        self.mark_liked(&t, like);
+        let uri = t.uri.clone();
+        Task::perform(
+            async move { api.set_liked(&uri, like).await.map_err(|e| format!("{e:#}")) },
+            move |r| Msg::LikeDone(t.clone(), like, r),
+        )
+    }
+
+    /// Show a song as liked or not, in the ♥ set and the Liked Songs list.
+    fn mark_liked(&mut self, t: &Track, liked: bool) {
+        if liked {
+            self.liked.insert(t.uri.clone());
+        } else {
+            self.liked.remove(&t.uri);
+        }
+        if let Some(list) = self.tracks.get_mut(&Source::Liked) {
+            list.retain(|x| x.uri != t.uri);
+            if liked {
+                list.insert(0, t.clone()); // newest first, like Spotify's
+            }
+        }
+    }
+
+    /// The playing song as a list entry (for ♥ and the playlist picker).
+    fn now_track(&self) -> Option<Track> {
+        let n = &self.now;
+        (!n.uri.is_empty() && n.uri.starts_with("spotify:track:")).then(|| Track {
+            uri: n.uri.clone(),
+            name: n.title.clone(),
+            artists: n.artists.clone(),
+            artist_refs: n.artist_refs.clone(),
+            album: n.album_id.as_ref().map(|id| Ref { id: id.clone(), name: n.album.clone() }),
+            image_url: n.cover_url.clone(),
+            duration_ms: n.duration_ms,
+        })
+    }
+
+    /// Is this song in the playlist, as far as we've loaded it?
+    fn in_playlist(&self, id: &str, uri: &str) -> bool {
+        self.tracks
+            .get(&Source::Playlist(id.to_string()))
+            .is_some_and(|l| l.iter().any(|t| t.uri == uri))
+    }
+
+    /// Playlists you can add songs to: your own and collaborative ones.
+    /// (Before we know your user id, all of them; Spotify refuses the rest.)
+    fn editable_playlists(&self) -> impl Iterator<Item = &Playlist> {
+        self.playlists.iter().filter(|p| {
+            p.collaborative || self.user_id.as_ref().is_none_or(|me| p.owner_id.is_empty() || *me == p.owner_id)
+        })
+    }
+
     fn set_home(&mut self, entries: Vec<HomeEntry>) {
         for e in &entries {
             if let HomeEntry::Item(i) = e
@@ -1087,6 +1243,8 @@ impl App {
                     name: i.name.clone(),
                     uri: i.uri.clone(),
                     owner: i.subtitle.strip_prefix("Playlist · ").unwrap_or_default().to_string(),
+                    owner_id: String::new(),
+                    collaborative: false,
                     image_url: i.image_url.clone(),
                 });
             }
@@ -1416,6 +1574,7 @@ impl App {
             return Task::none();
         };
         match key.as_ref() {
+            Key::Named(Named::Escape) if self.picker.is_some() => self.picker = None,
             Key::Named(Named::Escape) if self.menu.is_some() => self.menu = None,
             Key::Named(Named::Space) => return self.handle(Msg::TogglePlay),
             Key::Character("f") if modifiers.command() => {
@@ -1502,7 +1661,7 @@ impl App {
         let base = column![layout]
             .push(rule::horizontal(1))
             .push(container(self.player_bar()).style(move |_| surface_style(surface)));
-        match self.context_menu() {
+        match self.playlist_picker().or_else(|| self.context_menu()) {
             Some(menu) => stack![base, menu].into(),
             None => base.into(),
         }
@@ -1535,10 +1694,11 @@ impl App {
             let label = if t.artist_refs.len() == 1 { "Go to artist".into() } else { format!("Go to {}", a.name) };
             items = items.push(item(label, MenuAction::Go(View::Artist(a.id.clone()))));
         }
+        items = items.push(item("Add to playlist…".into(), MenuAction::AddToPlaylist(m.source.clone(), m.index)));
         items = items.push(item("Copy song link".into(), MenuAction::CopyLink(t.uri.clone())));
 
         const W: f32 = 230.0;
-        let rows = 3 + t.album.is_some() as usize + t.artist_refs.len();
+        let rows = 4 + t.album.is_some() as usize + t.artist_refs.len();
         let h = rows as f32 * 32.0 + 12.0;
         // Keep the menu on screen: flip left/up near the right/bottom edges.
         let (win_w, win_h) = window_size();
@@ -1560,6 +1720,72 @@ impl App {
         let catcher = mouse_area(container(space()).width(Length::Fill).height(Length::Fill))
             .on_press(Msg::CloseMenu)
             .on_right_press(Msg::CloseMenu);
+        Some(opaque(stack![catcher, pin(opaque(panel)).x(x).y(y)]).into())
+    }
+
+    /// The "Add to playlist" picker: your playlists with covers; ones that
+    /// already have the song are ticked. Drawn over everything like the menu.
+    fn playlist_picker(&self) -> Option<Element<'_, Msg>> {
+        let p = self.picker.as_ref()?;
+        let c = self.colors;
+        let mut list = column![].spacing(1);
+        let mut n = 0;
+        for pl in self.editable_playlists() {
+            n += 1;
+            let cover: Element<'_, Msg> = match pl.image_url.as_ref().and_then(|u| self.images.get(u)) {
+                Some(h) => image(h.clone()).width(32).height(32).border_radius(4.0).into(),
+                None => container(space()).width(32).height(32).style(move |_| container::Style {
+                    background: Some(Color { a: 0.08, ..c.fg }.into()),
+                    border: iced::Border { radius: 4.0.into(), ..Default::default() },
+                    ..container::Style::default()
+                }).into(),
+            };
+            let has = self.in_playlist(&pl.id, &p.track.uri);
+            let mut line = row![cover, text(&pl.name).size(14).width(Length::Fill).wrapping(text::Wrapping::None)]
+                .spacing(10)
+                .align_y(Alignment::Center);
+            if has {
+                line = line.push(text("Added").size(12).color(c.accent));
+            }
+            list = list.push(
+                button(line)
+                    .width(Length::Fill)
+                    .padding([5, 8])
+                    .style(hover_row(c, false))
+                    .on_press(Msg::AddToPlaylist(pl.id.clone())),
+            );
+        }
+        if n == 0 {
+            list = list.push(container(text("No playlists you can add to").size(13).color(c.fg_dim)).padding(8));
+        }
+
+        const W: f32 = 280.0;
+        let list_h = (n.max(1) as f32 * 43.0).min(360.0);
+        let h = list_h + 60.0;
+        let header = column![
+            text("Add to playlist").size(13).color(c.fg_dim),
+            text(&p.track.name).size(14).wrapping(text::Wrapping::None),
+        ]
+        .spacing(2)
+        .padding([4, 8]);
+        let body = column![header, scrollable(list).height(list_h)].spacing(6).width(W);
+
+        let (win_w, win_h) = window_size();
+        let x = if p.at.x + W > win_w { (p.at.x - W).max(0.0) } else { p.at.x };
+        let y = if p.at.y + h > win_h { (p.at.y - h).max(0.0) } else { p.at.y };
+        let panel = container(body).padding(6).style(move |_| container::Style {
+            background: Some(c.surface.into()),
+            border: iced::Border { radius: 10.0.into(), width: 1.0, color: Color { a: 0.15, ..c.fg } },
+            shadow: iced::Shadow {
+                color: Color { a: 0.45, ..Color::BLACK },
+                offset: iced::Vector::new(0.0, 6.0),
+                blur_radius: 18.0,
+            },
+            ..container::Style::default()
+        });
+        let catcher = mouse_area(container(space()).width(Length::Fill).height(Length::Fill))
+            .on_press(Msg::ClosePicker)
+            .on_right_press(Msg::ClosePicker);
         Some(opaque(stack![catcher, pin(opaque(panel)).x(x).y(y)]).into())
     }
 
@@ -2167,7 +2393,8 @@ impl App {
                 Source::Album(_) => None,
                 _ => Some(t.image_url.as_deref().map(thumb_url).and_then(|u| self.images.get(&u))),
             };
-            list = list.push(track_row(i, t, current, source.clone(), show_album, thumb, &self.colors));
+            let liked = self.liked.contains(&t.uri);
+            list = list.push(track_row(i, t, current, liked, source.clone(), show_album, thumb, &self.colors));
         }
         list.into()
     }
@@ -2536,7 +2763,19 @@ impl App {
         let info = column![title, artists]
         .spacing(2)
         .width(Length::Fill);
-        let left = row![cover, info]
+        // ♥ and + sit after the song info, as separate one-click buttons.
+        let can_save = self.now_track().is_some() && self.api.is_some();
+        let heart = heart_button(
+            self.liked.contains(&now.uri),
+            18.0,
+            can_save.then_some(Msg::ToggleLikeNow),
+            &self.colors,
+        );
+        let plus = small_icon_button(&ICONS.plus, 18.0, can_save.then_some(Msg::OpenPickerNow), &self.colors);
+        let left = row![
+            cover,
+            row![info, heart, plus].spacing(2).align_y(Alignment::Center)
+        ]
             .spacing(if self.panel_shown() { 0 } else { 14 })
             .align_y(Alignment::Center)
             .width(320);
@@ -2672,6 +2911,7 @@ fn track_row<'a>(
     index: usize,
     t: &'a Track,
     current: bool,
+    liked: bool,
     source: Source,
     show_album: bool,
     // None: no cover column. Some(None): cover not loaded yet (placeholder).
@@ -2713,7 +2953,8 @@ fn track_row<'a>(
         };
         line = line.push(container(album).width(Length::FillPortion(2)));
     }
-    line = line.push(text(fmt_time(t.duration_ms)).size(13).color(c.fg_dim));
+    line = line.push(heart_button(liked, 16.0, Some(Msg::ToggleLike(source.clone(), index)), c));
+    line = line.push(text(fmt_time(t.duration_ms)).size(13).color(c.fg_dim).width(40));
 
     // Clicking the row plays; the artist/album links inside take their own clicks.
     // Right-click opens the song menu.
@@ -3240,6 +3481,9 @@ struct Icons {
     shuffle: svg::Handle,
     repeat: svg::Handle,
     repeat_one: svg::Handle,
+    heart: svg::Handle,
+    heart_filled: svg::Handle,
+    plus: svg::Handle,
 }
 
 static ICONS: LazyLock<Icons> = LazyLock::new(|| {
@@ -3259,8 +3503,52 @@ static ICONS: LazyLock<Icons> = LazyLock::new(|| {
         shuffle: h(include_bytes!("../assets/icons/shuffle.svg")),
         repeat: h(include_bytes!("../assets/icons/repeat.svg")),
         repeat_one: h(include_bytes!("../assets/icons/repeat-one.svg")),
+        heart: h(include_bytes!("../assets/icons/heart.svg")),
+        heart_filled: h(include_bytes!("../assets/icons/heart-filled.svg")),
+        plus: h(include_bytes!("../assets/icons/plus.svg")),
     }
 });
+
+/// The ♥ button: filled accent when liked, a dim outline when not.
+fn heart_button<'a>(liked: bool, size: f32, msg: Option<Msg>, c: &theme::Colors) -> Element<'a, Msg> {
+    let (handle, tint) = match (&msg, liked) {
+        (_, true) => (&ICONS.heart_filled, c.accent),
+        (Some(_), false) => (&ICONS.heart, c.fg_dim),
+        (None, false) => (&ICONS.heart, Color { a: 0.35, ..c.fg_dim }),
+    };
+    round_icon_button(handle, size, tint, msg, c)
+}
+
+/// A small round icon button (dim icon, soft circle on hover).
+fn small_icon_button<'a>(handle: &svg::Handle, size: f32, msg: Option<Msg>, c: &theme::Colors) -> Element<'a, Msg> {
+    let tint = if msg.is_some() { c.fg_dim } else { Color { a: 0.35, ..c.fg_dim } };
+    round_icon_button(handle, size, tint, msg, c)
+}
+
+fn round_icon_button<'a>(
+    handle: &svg::Handle,
+    size: f32,
+    tint: Color,
+    msg: Option<Msg>,
+    c: &theme::Colors,
+) -> Element<'a, Msg> {
+    let fg = c.fg;
+    let box_size = size + 14.0;
+    button(icon(handle, size, tint))
+        .width(box_size)
+        .height(box_size)
+        .padding(0)
+        .style(move |_, status| {
+            let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: hover.then(|| Color { a: 0.08, ..fg }.into()),
+                border: iced::Border { radius: (box_size / 2.0).into(), ..Default::default() },
+                ..button::Style::default()
+            }
+        })
+        .on_press_maybe(msg)
+        .into()
+}
 
 /// An icon of `size` px, tinted `color`, centred in whatever holds it.
 fn icon<'a>(handle: &svg::Handle, size: f32, color: Color) -> Element<'a, Msg> {
