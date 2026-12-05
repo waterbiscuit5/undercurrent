@@ -138,6 +138,8 @@ enum Msg {
     ToggleLikeNow,
     /// Spotify answered a like/unlike: the song and whether it's now liked.
     LikeDone(Track, bool, Result<(), String>),
+    /// The + on a song row: pick a playlist for that song.
+    OpenPicker(Source, usize),
     /// The player bar's +: pick a playlist for the current song.
     OpenPickerNow,
     ClosePicker,
@@ -830,6 +832,11 @@ impl App {
                 // Undo what the button already showed.
                 self.mark_liked(&t, !liked);
                 self.status = format!("Couldn't {} it: {e}", if liked { "like" } else { "unlike" });
+            }
+            Msg::OpenPicker(source, index) => {
+                if let Some(t) = self.tracks.get(&source).and_then(|l| l.get(index)) {
+                    self.picker = Some(Picker { track: t.clone(), at: cursor_position() });
+                }
             }
             Msg::OpenPickerNow => {
                 if let Some(t) = self.now_track() {
@@ -2953,7 +2960,13 @@ fn track_row<'a>(
         };
         line = line.push(container(album).width(Length::FillPortion(2)));
     }
-    line = line.push(heart_button(liked, 16.0, Some(Msg::ToggleLike(source.clone(), index)), c));
+    line = line.push(
+        row![
+            heart_button(liked, 16.0, Some(Msg::ToggleLike(source.clone(), index)), c),
+            small_icon_button(&ICONS.plus, 16.0, Some(Msg::OpenPicker(source.clone(), index)), c),
+        ]
+        .spacing(0),
+    );
     line = line.push(text(fmt_time(t.duration_ms)).size(13).color(c.fg_dim).width(40));
 
     // Clicking the row plays; the artist/album links inside take their own clicks.
