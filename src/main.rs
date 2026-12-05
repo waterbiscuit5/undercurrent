@@ -22,6 +22,7 @@ use std::{
 };
 
 use iced::{
+    Padding,
     Alignment, Element, Font, Length, Subscription, Task, Theme,
     Color,
     Point, keyboard,
@@ -281,6 +282,12 @@ impl NowPlaying {
             self.can_prev = actions.contains_key("skip_prev");
             self.can_next = actions.contains_key("skip_next");
         }
+    }
+
+    /// Playing one song (plus autoplay) rather than an album/playlist; Soloist
+    /// then ignores shuffle and repeat-all.
+    fn single_song(&self) -> bool {
+        self.context_uri.starts_with("spotify:track:")
     }
 
     fn current_position(&self) -> u64 {
@@ -863,7 +870,9 @@ impl App {
             Msg::CycleRepeat => {
                 if let Some(r) = &self.remote {
                     // off -> whole playlist -> this song -> off
+                    // Song radio only supports repeating the song.
                     let next = match self.now.repeat.as_str() {
+                        "off" | "" if self.now.single_song() => "track",
                         "off" | "" => "context",
                         "context" => "track",
                         _ => "off",
@@ -1850,7 +1859,7 @@ impl App {
 
         let loading = self.pending.contains(view);
         let body: Element<'_, Msg> = match view {
-            View::Home => scrollable(self.home_body()).height(Length::Fill).into(),
+            View::Home => page_scroll(self.home_body()),
             View::Tracks(source) => {
                 let list: Element<'_, Msg> = match self.tracks.get(source) {
                     Some(tracks) => self.track_list(source, tracks),
@@ -1861,20 +1870,27 @@ impl App {
                     Some(h) => column![h, list].spacing(24).into(),
                     None => list,
                 };
-                scrollable(content).height(Length::Fill).into()
+                page_scroll(content)
             }
             View::Artist(id) => match self.artists.get(id) {
-                Some(a) => scrollable(self.artist_body(a)).height(Length::Fill).into(),
+                Some(a) => page_scroll(self.artist_body(a)),
                 None => dim(if loading { "Loading…".into() } else { String::new() }, c),
             },
-            View::Search(q) if q.is_empty() => scrollable(self.recent_searches_body()).height(Length::Fill).into(),
+            View::Search(q) if q.is_empty() => page_scroll(self.recent_searches_body()),
             View::Search(q) => match self.searches.get(q) {
-                Some(r) => scrollable(self.search_body(q, r)).height(Length::Fill).into(),
+                Some(r) => page_scroll(self.search_body(q, r)),
                 None => dim(if loading { "Searching…".into() } else { String::new() }, c),
             },
         };
 
-        column![header, body].spacing(16).padding(20).width(Length::Fill).into()
+        // No right padding, so the scrollbar sits flush against the divider;
+        // the header and scrolled content pad themselves instead.
+        let header = container(header).padding(Padding { right: PAGE_PAD, ..Padding::ZERO });
+        column![header, body]
+            .spacing(16)
+            .padding(Padding { top: PAGE_PAD, right: 0.0, bottom: PAGE_PAD, left: PAGE_PAD })
+            .width(Length::Fill)
+            .into()
     }
 
     fn home_body(&self) -> Element<'_, Msg> {
@@ -2522,11 +2538,15 @@ impl App {
                     border: iced::Border { radius: 2.0.into(), ..Default::default() },
                     ..container::Style::default()
                 });
-            let face = column![icon(handle, 20.0, tint), dot].spacing(2).align_x(Alignment::Center);
+            // An empty gap above the icon, as tall as the dot below, keeps the icon
+            // itself dead centre in its circle.
+            let face = column![space().height(4), icon(handle, 20.0, tint), dot]
+                .spacing(2)
+                .align_x(Alignment::Center);
             button(container(face).center(Length::Fill))
                 .width(40)
                 .height(40)
-                .padding([4, 0])
+                .padding(0)
                 .style(move |_, status| {
                     let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
                     let alpha = match (lit, hover) {
@@ -2562,7 +2582,7 @@ impl App {
         .on_press_maybe(enabled(Msg::TogglePlay, has_track));
         // Symmetric row (icon, icon, play, icon, icon) so play/pause is centred.
         let controls = row![
-            icon_btn(&ICONS.shuffle, now.shuffle, enabled(Msg::ToggleShuffle, has_track)),
+            icon_btn(&ICONS.shuffle, now.shuffle && !now.single_song(), enabled(Msg::ToggleShuffle, has_track && !now.single_song())),
             icon_btn(&ICONS.prev, false, enabled(Msg::Prev, now.can_prev)),
             play,
             icon_btn(&ICONS.next, false, enabled(Msg::Next, now.can_next)),
@@ -3069,6 +3089,8 @@ fn thumb_url(url: &str) -> String {
 }
 
 /// Home grid tile height (and its cover size) and Recents card cover size.
+/// Space around page content.
+const PAGE_PAD: f32 = 20.0;
 const TILE: f32 = 56.0;
 const CARD: f32 = 150.0;
 
@@ -3229,4 +3251,12 @@ fn surface_style(bg: Color) -> container::Style {
         background: Some(bg.into()),
         ..container::Style::default()
     }
+}
+
+/// A page's vertical scroll area: content keeps its right margin while the
+/// scrollbar runs along the very edge of the page.
+fn page_scroll<'a>(content: impl Into<Element<'a, Msg>>) -> Element<'a, Msg> {
+    scrollable(container(content).padding(Padding { right: PAGE_PAD, ..Padding::ZERO }))
+        .height(Length::Fill)
+        .into()
 }
