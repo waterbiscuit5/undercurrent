@@ -1126,8 +1126,19 @@ impl App {
         if !self.status.is_empty() {
             layout = layout.push(container(text(&self.status).size(12)).padding([4, 12]));
         }
+        // A soft light glow from the top of the window, fading out about a
+        // third of the way down (like Spotify's).
+        let (bg, fg) = (self.colors.bg, self.colors.fg);
+        let glow = iced::gradient::Linear::new(std::f32::consts::PI) // top -> bottom
+            .add_stop(0.0, theme::mix(bg, fg, 0.10))
+            .add_stop(0.12, theme::mix(bg, fg, 0.05))
+            .add_stop(0.35, bg);
+        let layout = container(layout).height(Length::Fill).style(move |_| container::Style {
+            background: Some(iced::Background::Gradient(glow.into())),
+            ..container::Style::default()
+        });
         let surface = self.colors.surface;
-        let base = layout
+        let base = column![layout]
             .push(rule::horizontal(1))
             .push(container(self.player_bar()).style(move |_| surface_style(surface)));
         match self.context_menu() {
