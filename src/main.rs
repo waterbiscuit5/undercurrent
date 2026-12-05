@@ -9,6 +9,7 @@ mod mpris;
 mod soloist;
 mod spotify;
 mod theme;
+mod tint;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -108,6 +109,10 @@ enum Msg {
     SearchLoaded(String, Result<SearchResults, String>),
     SearchInput(String),
     SearchSubmit,
+    /// Run a recent search again.
+    SearchAgain(String),
+    /// Remove one from recent searches.
+    ForgetSearch(String),
     Key(keyboard::Event),
     /// Right-clicked a song: open the menu for it at the cursor.
     OpenMenu(Source, usize),
@@ -126,6 +131,10 @@ enum Msg {
     TogglePanel,
     /// Clicked a queue song: skip forward this many songs to reach it.
     SkipForward(usize),
+    /// The colour picked from a cover (keyed by its URL).
+    CoverColor(String, Option<Color>),
+    /// Redraw while the panel colour fades to the new song's.
+    Animate,
     ArtistImage(String, Result<image::Handle, String>), // artist id
     HomeLoaded(Result<Vec<HomeEntry>, String>),
     /// A cover for a home tile/card (keyed by URL).
@@ -159,8 +168,14 @@ struct NowPlaying {
     album_id: Option<String>,
     duration_ms: u64,
     cover_url: Option<String>,
-    /// 640 px cover for the now-playing panel.
+    /// What it's playing from (album/playlist/artist/collection/DJ).
+    context_uri: String,
+    context_kind: String,
+    context_name: String,
+    context_cover: Option<String>,
+    /// 640 px cover for the now-playing panel, and 64 px for picking its colour.
     cover_large: Option<String>,
+    cover_small: Option<String>,
     playing: bool,
     position_ms: u64,
     /// When `position_ms` was measured (Unix ms), to extrapolate between updates.
@@ -225,9 +240,17 @@ impl NowPlaying {
                     .unwrap_or(0);
                 self.cover_url = cover_of(item, "default");
                 self.cover_large = cover_of(item, "large").or_else(|| self.cover_url.clone());
+                self.cover_small = cover_of(item, "small");
             } else {
                 *self = Self { volume: self.volume, ..Self::default() };
             }
+        }
+        if let Some(ctx) = ev.get("context").filter(|c| c.is_object()) {
+            self.context_uri = ctx["uri"].as_str().unwrap_or_default().to_string();
+            self.context_kind = ctx["entity_type"].as_str().unwrap_or_default().to_string();
+            self.context_name =
+                ctx["decorations"]["identity"]["name"].as_str().unwrap_or_default().to_string();
+            self.context_cover = cover_of(ctx, "default");
         }
         if let Some(status) = ev["status"].as_str() {
             self.playing = status == "playing";
@@ -312,6 +335,14 @@ struct App {
     queue_for: String,
     /// The now-playing panel is shown unless hidden.
     hide_panel: bool,
+    /// What you've played, newest first (saved; merged into Recents).
+    played: Vec<HomeEntry>,
+    /// Recent searches, newest first (saved).
+    recent_searches: Vec<String>,
+    /// Panel colour: fading from `tint_from` to `tint_to` since `tint_since` (Unix ms).
+    tint_from: Option<Color>,
+    tint_to: Option<Color>,
+    tint_since: u64,
     /// Slider positions while being dragged (sent to Soloist on release).
     seek_drag: Option<f64>,
     volume_drag: Option<f64>,
@@ -355,6 +386,8 @@ impl App {
                 app.tracks.insert(Source::Playlist(id), t);
             }
             app.set_home(lib.home);
+            app.played = lib.played;
+            app.recent_searches = lib.searches;
         }
         let covers = app.fetch_home_images();
         let sign_in = Task::perform(Api::sign_in(cfg.client_id), |r| {
@@ -373,6 +406,9 @@ impl App {
             // Records cursor position and window size without producing messages.
             iced::event::listen_with(track_pointer),
         ];
+        if now_ms().saturating_sub(self.tint_since) < TINT_FADE_MS {
+            subs.push(iced::time::every(Duration::from_millis(16)).map(|_| Msg::Animate));
+        }
         if self.now.playing {
             // Redraw a few times a second so the progress bar moves.
             subs.push(iced::time::every(Duration::from_millis(250)).map(|_| Msg::Tick));
@@ -549,8 +585,21 @@ impl App {
             Msg::SearchSubmit => {
                 let q = self.search_input.trim().to_string();
                 if !q.is_empty() {
-                    return self.navigate(View::Search(q));
+                    self.recent_searches.retain(|s| !s.eq_ignore_ascii_case(&q));
+                    self.recent_searches.insert(0, q.clone());
+                    self.recent_searches.truncate(12);
+                    self.save_cache();
                 }
+                // Empty search: the recent searches page.
+                return self.navigate(View::Search(q));
+            }
+            Msg::SearchAgain(q) => {
+                self.search_input = q;
+                return self.handle(Msg::SearchSubmit);
+            }
+            Msg::ForgetSearch(q) => {
+                self.recent_searches.retain(|s| *s != q);
+                self.save_cache();
             }
             Msg::Key(ev) => return self.on_key(ev),
             Msg::OpenMenu(source, index) => {
@@ -598,6 +647,15 @@ impl App {
             }
             Msg::CoverLoaded(_, Err(e)) => log::warn!("cover art: {e}"),
             Msg::TogglePanel => self.hide_panel = !self.hide_panel,
+            Msg::CoverColor(url, color) => {
+                // Ignore it if the song changed again while we were working it out.
+                if self.now.cover_small.as_deref() == Some(url.as_str()) {
+                    self.tint_from = Some(self.panel_tint());
+                    self.tint_to = color;
+                    self.tint_since = now_ms();
+                }
+            }
+            Msg::Animate => {}
             Msg::SkipForward(n) => {
                 // Soloist has no "skip to"; quick repeated skips land on the right song.
                 if let Some(r) = &self.remote {
@@ -749,6 +807,17 @@ impl App {
                     h.send(mpris::Update::Seeked(self.now.current_position()));
                 }
                 let mut tasks = Vec::new();
+                // Started playing from somewhere new: remember it for Recents.
+                if let Some(entry) = self.context_entry()
+                    && self.played.first().map(entry_key) != Some(entry_key(&entry))
+                {
+                    let key = entry_key(&entry);
+                    self.played.retain(|e| entry_key(e) != key);
+                    self.played.insert(0, entry);
+                    self.played.truncate(40);
+                    self.save_cache();
+                    tasks.push(self.fetch_home_images());
+                }
                 // New song: ask for the queue again (it moved on), and get the big cover.
                 if self.now.uri != self.queue_for {
                     self.queue_for = self.now.uri.clone();
@@ -756,6 +825,11 @@ impl App {
                         r.get_queue(QUEUE_LEN);
                     }
                     tasks.push(self.fetch_images(self.now.cover_large.clone().into_iter().collect()));
+                    if let Some(url) = self.now.cover_small.clone() {
+                        tasks.push(Task::perform(tint::cover_color(url.clone()), move |c| {
+                            Msg::CoverColor(url.clone(), c)
+                        }));
+                    }
                 }
                 // New song: fetch its cover if we don't have it.
                 if let Some(url) = self.now.cover_url.clone()
@@ -795,7 +869,7 @@ impl App {
             View::Tracks(Source::Album(id)) => self.albums.contains_key(id),
             View::Tracks(_) => true, // Search / ArtistLiked lists come with their pages.
             View::Artist(id) => self.artists.contains_key(id),
-            View::Search(q) => self.searches.contains_key(q),
+            View::Search(q) => q.is_empty() || self.searches.contains_key(q),
         };
         if have || !self.pending.insert(view.clone()) {
             return Task::none();
@@ -866,12 +940,12 @@ impl App {
     fn home_grid(&self) -> Vec<HomeEntry> {
         let mut grid = vec![HomeEntry::Dj, HomeEntry::Liked];
         let add = |e: HomeEntry, grid: &mut Vec<HomeEntry>| {
-            if grid.len() < 8 && !grid.contains(&e) {
+            if grid.len() < 8 && !grid.iter().any(|g| entry_key(g) == entry_key(&e)) {
                 grid.push(e);
             }
         };
-        for e in &self.home {
-            add(e.clone(), &mut grid);
+        for e in self.recents() {
+            add(e, &mut grid);
         }
         for p in &self.playlists {
             add(HomeEntry::Item(playlist_item(p)), &mut grid);
@@ -879,12 +953,63 @@ impl App {
         grid
     }
 
+    /// Recents: what Rustify saw you play, then Spotify's history, no repeats.
+    fn recents(&self) -> Vec<HomeEntry> {
+        let mut out: Vec<HomeEntry> = Vec::new();
+        for e in self.played.iter().chain(self.home.iter()) {
+            if !out.iter().any(|o| entry_key(o) == entry_key(e)) {
+                out.push(e.clone());
+            }
+        }
+        out
+    }
+
+    /// The thing currently playing from, as a Recents entry.
+    fn context_entry(&self) -> Option<HomeEntry> {
+        let n = &self.now;
+        let uri = n.context_uri.as_str();
+        if uri.is_empty() {
+            return None;
+        }
+        if uri == DJ_URI {
+            return Some(HomeEntry::Dj);
+        }
+        if uri.ends_with(":collection") || n.context_kind == "collection" {
+            return Some(HomeEntry::Liked);
+        }
+        let id = uri.rsplit(':').next()?.to_string();
+        let (kind, subtitle) = match uri.split(':').nth(1)? {
+            "playlist" => {
+                let owner = self.known_playlists.get(&id).map(|p| p.owner.clone()).unwrap_or_default();
+                (HomeKind::Playlist, if owner.is_empty() { "Playlist".into() } else { format!("Playlist · {owner}") })
+            }
+            "album" => (HomeKind::Album, if n.album == n.context_name && !n.artists.is_empty() {
+                format!("Album · {}", n.artists)
+            } else {
+                "Album".into()
+            }),
+            "artist" => (HomeKind::Artist, "Artist".into()),
+            _ => return None,
+        };
+        if n.context_name.is_empty() {
+            return None;
+        }
+        Some(HomeEntry::Item(HomeItem {
+            kind,
+            id,
+            name: n.context_name.clone(),
+            subtitle,
+            uri: uri.to_string(),
+            image_url: n.context_cover.clone(),
+        }))
+    }
+
     /// Download covers for everything on the home page we don't have yet.
     fn fetch_home_images(&mut self) -> Task<Msg> {
         let urls = self
             .home_grid()
             .iter()
-            .chain(self.home.iter())
+            .chain(self.recents().iter())
             .filter_map(|e| match e {
                 HomeEntry::Item(i) => i.image_url.clone(),
                 _ => None,
@@ -918,6 +1043,8 @@ impl App {
             playlists: self.playlists.clone(),
             liked: self.tracks.get(&Source::Liked).cloned(),
             home: self.home.clone(),
+            played: self.played.clone(),
+            searches: self.recent_searches.clone(),
             ..Default::default()
         };
         for (source, tracks) in &self.tracks {
@@ -937,7 +1064,11 @@ impl App {
             Key::Named(Named::Escape) if self.menu.is_some() => self.menu = None,
             Key::Named(Named::Space) => return self.handle(Msg::TogglePlay),
             Key::Character("f") if modifiers.command() => {
-                return iced::widget::operation::focus(Id::new(SEARCH_ID));
+                let focus = iced::widget::operation::focus(Id::new(SEARCH_ID));
+                if self.search_input.trim().is_empty() {
+                    return Task::batch([self.navigate(View::Search(String::new())), focus]);
+                }
+                return focus;
             }
             Key::Named(Named::ArrowLeft) if modifiers.alt() => return self.handle(Msg::Back),
             _ => {}
@@ -1080,10 +1211,16 @@ impl App {
         let pill = container(
             // Fixed-size svg: icon() fills its parent, which would stretch the pill.
             row![
-                svg(ICONS.search.clone())
-                    .width(16)
-                    .height(16)
-                    .style(move |_, _| svg::Style { color: Some(c.fg_dim) }),
+                // Click the magnifier for recent searches.
+                button(
+                    svg(ICONS.search.clone())
+                        .width(16)
+                        .height(16)
+                        .style(move |_, _| svg::Style { color: Some(c.fg_dim) }),
+                )
+                .padding(4)
+                .style(hover_row(c, false))
+                .on_press(Msg::Navigate(View::Search(String::new()))),
                 input
             ]
                 .spacing(6)
@@ -1180,11 +1317,21 @@ impl App {
             .padding(0)
             .style(button::text)
             .on_press_maybe((self.history.len() > 1).then_some(Msg::Back));
+        // Albums and playlists play from song 1 (like Spotify's Play button);
+        // otherwise, with shuffle on, Spotify would start anywhere.
+        let first_song = match view {
+            View::Tracks(s @ (Source::Album(_) | Source::Playlist(_)))
+                if self.tracks.get(s).is_some_and(|t| !t.is_empty()) =>
+            {
+                Some(Msg::PlayTrack(s.clone(), 0))
+            }
+            _ => None,
+        };
         let play_btn = |uri: String| {
             button(text("▶  Play").size(14))
                 .padding([6, 16])
                 .style(button::primary)
-                .on_press(Msg::PlayUri(uri))
+                .on_press(first_song.clone().unwrap_or(Msg::PlayUri(uri)))
         };
 
         // Title row: back, title, optional Play; subtitle below.
@@ -1219,6 +1366,7 @@ impl App {
                 }
                 None => ("Album".into(), dim(String::new(), c), None),
             },
+            View::Search(q) if q.is_empty() => ("Recent searches".into(), dim(String::new(), c), None),
             View::Tracks(Source::Search(q)) | View::Search(q) => {
                 (format!("Results for \u{201c}{q}\u{201d}"), dim(String::new(), c), None)
             }
@@ -1262,6 +1410,7 @@ impl App {
                 Some(a) => scrollable(self.artist_body(a)).height(Length::Fill).into(),
                 None => dim(if loading { "Loading…".into() } else { String::new() }, c),
             },
+            View::Search(q) if q.is_empty() => scrollable(self.recent_searches_body()).height(Length::Fill).into(),
             View::Search(q) => match self.searches.get(q) {
                 Some(r) => scrollable(self.search_body(q, r)).height(Length::Fill).into(),
                 None => dim(if loading { "Searching…".into() } else { String::new() }, c),
@@ -1286,10 +1435,11 @@ impl App {
         let mut col = column![rows].spacing(10);
 
         // Recents: big covers in a sideways-scrolling row.
-        if !self.home.is_empty() {
+        let recents = self.recents();
+        if !recents.is_empty() {
             let mut cards = row![].spacing(14);
-            for e in self.home.iter().take(14) {
-                cards = cards.push(self.home_card(e));
+            for e in recents.into_iter().take(14) {
+                cards = cards.push(self.home_card_owned(e));
             }
             col = col.push(section("Recents", c)).push(
                 scrollable(cards).direction(scrollable::Direction::Horizontal(
@@ -1427,6 +1577,10 @@ impl App {
             .into()
     }
 
+    fn home_card_owned(&self, e: HomeEntry) -> Element<'_, Msg> {
+        self.home_card(&e)
+    }
+
     /// A Recents card: big cover, name, subtitle.
     fn home_card(&self, e: &HomeEntry) -> Element<'_, Msg> {
         let c = &self.colors;
@@ -1447,6 +1601,38 @@ impl App {
         .style(hover_row(self.colors, false))
         .on_press(Self::entry_msg(e))
         .into()
+    }
+
+    fn recent_searches_body(&self) -> Element<'_, Msg> {
+        let c = self.colors;
+        if self.recent_searches.is_empty() {
+            return dim("Nothing yet. Searches you make show up here.".into(), &c);
+        }
+        let mut col = column![].spacing(1).max_width(560);
+        for q in &self.recent_searches {
+            let forget = button(text("✕").size(13).color(c.fg_dim))
+                .padding([4, 10])
+                .style(hover_row(c, false))
+                .on_press(Msg::ForgetSearch(q.clone()));
+            let row = row![
+                svg(ICONS.search.clone())
+                    .width(16)
+                    .height(16)
+                    .style(move |_, _| svg::Style { color: Some(c.fg_dim) }),
+                text(q.clone()).size(14).width(Length::Fill),
+                forget,
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center);
+            col = col.push(
+                button(row)
+                    .width(Length::Fill)
+                    .padding([6, 12])
+                    .style(hover_row(c, false))
+                    .on_press(Msg::SearchAgain(q.clone())),
+            );
+        }
+        col.into()
     }
 
     fn count_label(&self, source: &Source) -> String {
@@ -1682,6 +1868,18 @@ impl App {
         col.into()
     }
 
+    /// The panel's colour right now (mid-fade between songs), or the plain
+    /// background if there's no cover colour.
+    fn panel_tint(&self) -> Color {
+        let bg = self.colors.bg;
+        let dark = theme::luminance(bg) < 0.5;
+        let to = self.tint_to.map_or(bg, |c| tint::for_background(c, dark));
+        let from = self.tint_from.unwrap_or(bg);
+        let t = (now_ms().saturating_sub(self.tint_since) as f32 / TINT_FADE_MS as f32).min(1.0);
+        let t = t * t * (3.0 - 2.0 * t); // ease in and out
+        theme::mix(from, to, t)
+    }
+
     fn panel_shown(&self) -> bool {
         !self.hide_panel && !self.now.uri.is_empty()
     }
@@ -1735,22 +1933,39 @@ impl App {
         .spacing(4);
 
         if !self.queue.is_empty() {
-            // Songs you queued yourself play first, then the rest of the playlist/album.
-            let (mine, rest): (Vec<_>, Vec<_>) = self.queue.iter().enumerate().partition(|(_, q)| q.queued);
-            for (label, list) in [("Next in queue", mine), ("Next up", rest)] {
-                if list.is_empty() {
-                    continue;
+            // In play order, with a heading wherever the source changes.
+            let mut last: Option<&str> = None;
+            for (i, q) in self.queue.iter().enumerate() {
+                if last != Some(q.source.as_str()) {
+                    last = Some(&q.source);
+                    let label = match q.source.as_str() {
+                        "queue" => "Next in queue".to_string(),
+                        "autoplay" => "Autoplay: similar songs".to_string(),
+                        _ if !now.context_name.is_empty() => format!("Next from: {}", now.context_name),
+                        _ => "Next up".to_string(),
+                    };
+                    col = col.push(space().height(14)).push(text(label).size(14).font(bold));
                 }
-                col = col.push(space().height(14)).push(text(label).size(14).font(bold));
-                for (i, q) in list {
-                    col = col.push(self.queue_row(i, q));
-                }
+                col = col.push(self.queue_row(i, q));
             }
         }
+        // Cover colour at the top, fading into the normal background further
+        // down, like Spotify's panel.
+        let tint = self.panel_tint();
+        let bg = c.bg;
+        let gradient = iced::gradient::Linear::new(std::f32::consts::PI) // top -> bottom
+            .add_stop(0.0, tint)
+            .add_stop(0.3, theme::mix(tint, bg, 0.25))
+            .add_stop(0.6, theme::mix(tint, bg, 0.7))
+            .add_stop(0.9, bg);
         Some(
             container(scrollable(container(col).width(PANEL_W).padding([14, 16])).height(Length::Fill))
                 .width(PANEL_W)
                 .height(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(iced::Background::Gradient(gradient.into())),
+                    ..container::Style::default()
+                })
                 .into(),
         )
     }
@@ -1828,11 +2043,37 @@ impl App {
                 (Some(_), true) => c.accent,
                 (Some(_), false) => c.fg,
             };
-            button(icon(handle, 20.0, tint))
+            // When on: accent icon on a soft accent circle, plus a dot underneath
+            // (like Spotify), so it's obvious at a glance.
+            let lit = on && msg.is_some();
+            let dot = container(space())
+                .width(4)
+                .height(4)
+                .style(move |_| container::Style {
+                    background: lit.then(|| c.accent.into()),
+                    border: iced::Border { radius: 2.0.into(), ..Default::default() },
+                    ..container::Style::default()
+                });
+            let face = column![icon(handle, 20.0, tint), dot].spacing(2).align_x(Alignment::Center);
+            button(container(face).center(Length::Fill))
                 .width(40)
-                .height(36)
-                .padding(0)
-                .style(button::text)
+                .height(40)
+                .padding([4, 0])
+                .style(move |_, status| {
+                    let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                    let alpha = match (lit, hover) {
+                        (true, true) => 0.26,
+                        (true, false) => 0.18,
+                        (false, true) => 0.08,
+                        (false, false) => 0.0,
+                    };
+                    let base = if lit { c.accent } else { c.fg };
+                    button::Style {
+                        background: (alpha > 0.0).then(|| Color { a: alpha, ..base }.into()),
+                        border: iced::Border { radius: 20.0.into(), ..Default::default() },
+                        ..button::Style::default()
+                    }
+                })
                 .on_press_maybe(msg)
         };
         let repeat_icon = if now.repeat == "track" { &ICONS.repeat_one } else { &ICONS.repeat };
@@ -2085,6 +2326,15 @@ fn window_size() -> (f32, f32) {
     if w > 0.0 { (w, h) } else { (1100.0, 720.0) }
 }
 
+/// Identity of a home entry, for removing duplicates.
+fn entry_key(e: &HomeEntry) -> String {
+    match e {
+        HomeEntry::Dj => DJ_URI.to_string(),
+        HomeEntry::Liked => "liked".to_string(),
+        HomeEntry::Item(i) => i.uri.clone(),
+    }
+}
+
 /// Which search result is shown as the top result (index into its list).
 #[derive(Debug, Clone, Copy)]
 enum Top {
@@ -2192,6 +2442,8 @@ const PANEL_W: f32 = 300.0;
 /// Panel cover: the panel width minus its padding.
 const PANEL_COVER: f32 = PANEL_W - 32.0;
 const QUEUE_LEN: u32 = 20;
+/// How long the panel colour takes to fade to a new song's.
+const TINT_FADE_MS: u64 = 700;
 
 /// An upcoming song in Soloist's queue.
 #[derive(Debug, Clone)]
@@ -2199,8 +2451,9 @@ struct QueueEntry {
     title: String,
     artists: String,
     cover: Option<String>,
-    /// Added with "Add to queue" (vs. coming up next in the playlist/album).
-    queued: bool,
+    /// "queue" (you added it), "context" (the album/playlist playing) or
+    /// "autoplay" (Spotify's similar songs once that runs out).
+    source: String,
 }
 
 impl QueueEntry {
@@ -2217,7 +2470,7 @@ impl QueueEntry {
             title: deco["identity"]["name"].as_str()?.to_string(),
             artists: artists.join(", "),
             cover: cover_of(item, "small"),
-            queued: v["source"].as_str().is_some_and(|s| s != "context"),
+            source: v["source"].as_str().unwrap_or("context").to_string(),
         })
     }
 }
