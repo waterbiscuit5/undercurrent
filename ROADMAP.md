@@ -18,19 +18,21 @@ Navigation
 - [x] Search (songs, albums, artists, playlists); Spotify caps it at 10 results per type
 
 Sidebar
-- Idea: collapsible library sidebar. Collapsed = a slim column of playlist covers (like Spotify's),
-  expanded = names as now
+- [x] Collapsible library sidebar with covers (playlists + saved albums); collapsed = slim column of covers
 
 Now playing
-- Big cover art lives in the right-side now-playing panel; the player bar keeps its small 56 px thumbnail
-  for now (probably removed once the right panel exists)
-- Right-side "now playing" panel like Spotify's: big cover, song info, queue ("Next up") (queue view wanted)
+- [x] Right-side panel: big cover, song info, queue in play order (click to skip to), tinted with the
+  cover's colour. The bar's thumbnail hides while the panel is open
 
 Library actions
 - Add to playlist (needs playlist-modify scopes → one re-consent)
 - Like/unlike songs (♥) (needs user-library-modify) (wanted). MUST be its own one-click ♥ button,
   separate from add-to-playlist. Don't merge them like Spotify's current "+"/save button
-- Right-click menu on songs: add to queue, add to playlist, go to album/artist, copy link (wanted)
+- [x] Right-click menu on songs: play, add to queue, go to album/artist, copy link (add to playlist: not yet)
+
+Ideas not started
+- Covers on rows in song lists (like Spotify)
+- Arrow-key seeking, forward button / mouse back button
 
 Nice to have
 - [x] Keyboard shortcuts: Space play/pause, Ctrl+F search, Alt+← back (arrow-key seeking not done)
@@ -40,6 +42,9 @@ Nice to have
   player bar has to follow the Web API's player state instead of Soloist's events
 
 Home page: [x] built 2026-12-04 (greeting, 4×2 shortcut grid, Recents row, home button, cached)
+- [x] Recents also from Rustify's own play history (Spotify's misses albums)
+- [x] On repeat, Your top artists, Latest from your artists, Forgotten favourites
+- [x] Last.fm "Because you listen to" / "More like" rows (needs lastfm_api_key in config)
 - Sections the user wants: your playlists, "Jump back in" (recent playlists/albums, from the
   `context` of recently played items), DJ (big button), recently played songs
 - Layout (modelled on the real Spotify home, minus what the API blocks):
