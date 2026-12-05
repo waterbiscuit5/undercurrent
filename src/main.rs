@@ -122,6 +122,10 @@ enum Msg {
     Soloist(soloist::Event),
     Mpris(mpris::Event),
     CoverLoaded(String, Result<image::Handle, String>),
+    /// Show/hide the now-playing panel on the right.
+    TogglePanel,
+    /// Clicked a queue song: skip forward this many songs to reach it.
+    SkipForward(usize),
     ArtistImage(String, Result<image::Handle, String>), // artist id
     HomeLoaded(Result<Vec<HomeEntry>, String>),
     /// A cover for a home tile/card (keyed by URL).
@@ -155,6 +159,8 @@ struct NowPlaying {
     album_id: Option<String>,
     duration_ms: u64,
     cover_url: Option<String>,
+    /// 640 px cover for the now-playing panel.
+    cover_large: Option<String>,
     playing: bool,
     position_ms: u64,
     /// When `position_ms` was measured (Unix ms), to extrapolate between updates.
@@ -217,13 +223,8 @@ impl NowPlaying {
                     .as_u64()
                     .or_else(|| item["playback"]["duration_ms"].as_u64())
                     .unwrap_or(0);
-                self.cover_url = deco["visual_identity"]["cover"].as_array().and_then(|c| {
-                    c.iter()
-                        .find(|i| i["size"] == "default")
-                        .or_else(|| c.first())
-                        .and_then(|i| i["url"].as_str())
-                        .map(str::to_string)
-                });
+                self.cover_url = cover_of(item, "default");
+                self.cover_large = cover_of(item, "large").or_else(|| self.cover_url.clone());
             } else {
                 *self = Self { volume: self.volume, ..Self::default() };
             }
@@ -305,6 +306,12 @@ struct App {
     menu: Option<Menu>,
     now: NowPlaying,
     cover: Option<(String, image::Handle)>,
+    /// Upcoming songs (from Soloist's queue_changed).
+    queue: Vec<QueueEntry>,
+    /// Song the queue was last asked for, so we ask again when it changes.
+    queue_for: String,
+    /// The now-playing panel is shown unless hidden.
+    hide_panel: bool,
     /// Slider positions while being dragged (sent to Soloist on release).
     seek_drag: Option<f64>,
     volume_drag: Option<f64>,
@@ -557,6 +564,7 @@ impl App {
                     MenuAction::AddToQueue(uri) => match &self.remote {
                         Some(r) => {
                             r.add_to_queue(&uri);
+                            r.get_queue(QUEUE_LEN);
                             self.status = "Added to queue".into();
                         }
                         None => self.status = "Not connected to Soloist".into(),
@@ -589,6 +597,15 @@ impl App {
                 }
             }
             Msg::CoverLoaded(_, Err(e)) => log::warn!("cover art: {e}"),
+            Msg::TogglePanel => self.hide_panel = !self.hide_panel,
+            Msg::SkipForward(n) => {
+                // Soloist has no "skip to"; quick repeated skips land on the right song.
+                if let Some(r) = &self.remote {
+                    for _ in 0..n {
+                        r.next();
+                    }
+                }
+            }
             Msg::ArtistImage(id, Ok(handle)) => {
                 self.artist_images.insert(id, handle);
             }
@@ -693,6 +710,7 @@ impl App {
     fn on_soloist(&mut self, ev: soloist::Event) -> Task<Msg> {
         match ev {
             soloist::Event::Connected(remote) => {
+                remote.get_queue(QUEUE_LEN);
                 self.remote = Some(remote);
                 if self.status.starts_with("Not connected") || self.status.starts_with("Soloist:") {
                     self.status.clear();
@@ -712,6 +730,16 @@ impl App {
                         self.status =
                             "Soloist isn't logged in; pick \"Rustify\" once from the Spotify app".into();
                     }
+                    Some("queue_changed") => {
+                        self.queue = v["upcoming"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(QueueEntry::parse)
+                            .collect();
+                        let urls = self.queue.iter().filter_map(|q| q.cover.clone()).collect();
+                        return self.fetch_images(urls);
+                    }
                     _ => self.now.apply(&v),
                 }
                 // Soloist re-syncs position after seeks (from anywhere); pass the jump on.
@@ -720,14 +748,24 @@ impl App {
                 {
                     h.send(mpris::Update::Seeked(self.now.current_position()));
                 }
+                let mut tasks = Vec::new();
+                // New song: ask for the queue again (it moved on), and get the big cover.
+                if self.now.uri != self.queue_for {
+                    self.queue_for = self.now.uri.clone();
+                    if let Some(r) = &self.remote {
+                        r.get_queue(QUEUE_LEN);
+                    }
+                    tasks.push(self.fetch_images(self.now.cover_large.clone().into_iter().collect()));
+                }
                 // New song: fetch its cover if we don't have it.
                 if let Some(url) = self.now.cover_url.clone()
                     && self.cover.as_ref().map(|(u, _)| u) != Some(&url)
                 {
-                    return Task::perform(fetch_image(url.clone()), move |r| {
+                    tasks.push(Task::perform(fetch_image(url.clone()), move |r| {
                         Msg::CoverLoaded(url.clone(), r)
-                    });
+                    }));
                 }
+                return Task::batch(tasks);
             }
         }
         Task::none()
@@ -949,7 +987,10 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Msg> {
-        let body = row![self.sidebar(), rule::vertical(1), self.page()].height(Length::Fill);
+        let mut body = row![self.sidebar(), rule::vertical(1), self.page()].height(Length::Fill);
+        if let Some(panel) = self.now_panel() {
+            body = body.push(rule::vertical(1)).push(panel);
+        }
         let mut layout = column![self.top_bar(), body];
         if !self.status.is_empty() {
             layout = layout.push(container(text(&self.status).size(12)).padding([4, 12]));
@@ -1641,13 +1682,117 @@ impl App {
         col.into()
     }
 
+    fn panel_shown(&self) -> bool {
+        !self.hide_panel && !self.now.uri.is_empty()
+    }
+
+    /// The right-hand now-playing panel: big cover, song, artists, then the
+    /// queue. Hidden while nothing is playing or when toggled off.
+    fn now_panel(&self) -> Option<Element<'_, Msg>> {
+        if !self.panel_shown() {
+            return None;
+        }
+        let c = self.colors;
+        let now = &self.now;
+        let bold = Font { weight: iced::font::Weight::Bold, ..Font::DEFAULT };
+        let cover: Element<'_, Msg> = match now.cover_large.as_ref().and_then(|u| self.images.get(u)) {
+            // Fixed square size: Fill inside a scrollable lets it grow to 640 px.
+            Some(h) => image(h.clone())
+                .width(PANEL_COVER)
+                .height(PANEL_COVER)
+                .content_fit(iced::ContentFit::Cover)
+                .border_radius(8.0)
+                .into(),
+            None => container(space())
+                .width(PANEL_COVER)
+                .height(PANEL_COVER)
+                .style(move |_| container::Style {
+                    background: Some(Color { a: 0.08, ..c.fg }.into()),
+                    border: iced::Border { radius: 8.0.into(), ..Default::default() },
+                    ..container::Style::default()
+                })
+                .into(),
+        };
+        let title: Element<'_, Msg> = match &now.album_id {
+            Some(id) => link(&now.title, 20.0, c.fg, &c)
+                .on_press(Msg::Navigate(View::Tracks(Source::Album(id.clone()))))
+                .into(),
+            None => text(&now.title).size(20).into(),
+        };
+        let artists: Element<'_, Msg> = if now.artist_refs.is_empty() {
+            text(&now.artists).size(14).color(c.fg_dim).into()
+        } else {
+            artist_links(&now.artist_refs, &c, 14.0)
+        };
+        let mut col = column![
+            text("Now playing").size(13).font(bold).color(c.fg_dim),
+            space().height(4),
+            cover,
+            space().height(6),
+            title,
+            artists,
+        ]
+        .spacing(4);
+
+        if !self.queue.is_empty() {
+            // Songs you queued yourself play first, then the rest of the playlist/album.
+            let (mine, rest): (Vec<_>, Vec<_>) = self.queue.iter().enumerate().partition(|(_, q)| q.queued);
+            for (label, list) in [("Next in queue", mine), ("Next up", rest)] {
+                if list.is_empty() {
+                    continue;
+                }
+                col = col.push(space().height(14)).push(text(label).size(14).font(bold));
+                for (i, q) in list {
+                    col = col.push(self.queue_row(i, q));
+                }
+            }
+        }
+        Some(
+            container(scrollable(container(col).width(PANEL_W).padding([14, 16])).height(Length::Fill))
+                .width(PANEL_W)
+                .height(Length::Fill)
+                .into(),
+        )
+    }
+
+    fn queue_row<'a>(&'a self, index: usize, q: &'a QueueEntry) -> Element<'a, Msg> {
+        let c = self.colors;
+        let thumb: Element<'_, Msg> = match q.cover.as_ref().and_then(|u| self.images.get(u)) {
+            Some(h) => image(h.clone()).width(40).height(40).border_radius(4.0).into(),
+            None => container(space()).width(40).height(40).style(move |_| container::Style {
+                background: Some(Color { a: 0.08, ..c.fg }.into()),
+                border: iced::Border { radius: 4.0.into(), ..Default::default() },
+                ..container::Style::default()
+            }).into(),
+        };
+        let row = row![
+            thumb,
+            column![
+                text(&q.title).size(13).wrapping(text::Wrapping::None),
+                text(&q.artists).size(12).color(c.fg_dim).wrapping(text::Wrapping::None),
+            ]
+            .spacing(1)
+            .width(Length::Fill),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+        button(row)
+            .width(Length::Fill)
+            .padding([4, 6])
+            .style(hover_row(c, false))
+            .on_press(Msg::SkipForward(index + 1))
+            .into()
+    }
+
     fn player_bar(&self) -> Element<'_, Msg> {
         let now = &self.now;
         let connected = self.remote.is_some();
         let has_track = !now.uri.is_empty();
 
-        // Left: cover + title/artist.
+        // Left: cover + title/artist. The panel shows a big cover, so the bar
+        // only has one while the panel is hidden.
         let cover: Element<'_, Msg> = match &self.cover {
+            _ if self.panel_shown() => space().width(0).into(),
             Some((url, handle)) if now.cover_url.as_ref() == Some(url) => {
                 image(handle.clone()).width(COVER).height(COVER).into()
             }
@@ -1668,7 +1813,10 @@ impl App {
         let info = column![title, artists]
         .spacing(2)
         .width(Length::Fill);
-        let left = row![cover, info].spacing(14).align_y(Alignment::Center).width(320);
+        let left = row![cover, info]
+            .spacing(if self.panel_shown() { 0 } else { 14 })
+            .align_y(Alignment::Center)
+            .width(320);
 
         // Centre: controls + progress.
         let c = self.colors;
@@ -1733,7 +1881,19 @@ impl App {
 
         // Right: volume.
         let volume = self.volume_drag.unwrap_or(now.volume as f64);
+        let panel_btn = button(icon(
+            &ICONS.panel,
+            18.0,
+            if self.hide_panel { c.fg_dim } else { c.accent },
+        ))
+        .width(36)
+        .height(32)
+        .padding(0)
+        .style(button::text)
+        .on_press(Msg::TogglePanel);
         let right = row![
+            panel_btn,
+            space().width(6),
             text("Vol").size(12).color(c.fg_dim),
             slider(0.0..=100.0, volume, Msg::VolumeDrag)
                 .on_release(Msg::VolumeRelease)
@@ -2027,12 +2187,60 @@ fn greeting() -> String {
 /// Artist page photo diameter in pixels.
 const ARTIST_PHOTO: f32 = 160.0;
 
+/// Now-playing panel width, and how many upcoming songs it lists.
+const PANEL_W: f32 = 300.0;
+/// Panel cover: the panel width minus its padding.
+const PANEL_COVER: f32 = PANEL_W - 32.0;
+const QUEUE_LEN: u32 = 20;
+
+/// An upcoming song in Soloist's queue.
+#[derive(Debug, Clone)]
+struct QueueEntry {
+    title: String,
+    artists: String,
+    cover: Option<String>,
+    /// Added with "Add to queue" (vs. coming up next in the playlist/album).
+    queued: bool,
+}
+
+impl QueueEntry {
+    fn parse(v: &Value) -> Option<Self> {
+        let item = &v["item"];
+        let deco = &item["decorations"];
+        let artists: Vec<&str> = deco["creators"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|a| a["entity"]["decorations"]["identity"]["name"].as_str())
+            .collect();
+        Some(Self {
+            title: deco["identity"]["name"].as_str()?.to_string(),
+            artists: artists.join(", "),
+            cover: cover_of(item, "small"),
+            queued: v["source"].as_str().is_some_and(|s| s != "context"),
+        })
+    }
+}
+
+/// A cover URL of the given size ("small" 64, "default" 300, "large" 640)
+/// from a Soloist item, falling back to the first one.
+fn cover_of(item: &Value, size: &str) -> Option<String> {
+    let covers = item["decorations"]["visual_identity"]["cover"].as_array()?;
+    covers
+        .iter()
+        .find(|i| i["size"] == size)
+        .or_else(|| covers.first())
+        .and_then(|i| i["url"].as_str())
+        .map(str::to_string)
+}
+
 /// Player-bar cover size in pixels.
 const COVER: f32 = 56.0;
 
 /// Control icons, embedded at build time (see assets/icons/README.md to swap them).
 struct Icons {
     back: svg::Handle,
+    panel: svg::Handle,
     dj: svg::Handle,
     home: svg::Handle,
     search: svg::Handle,
@@ -2049,6 +2257,7 @@ static ICONS: LazyLock<Icons> = LazyLock::new(|| {
     let h = |bytes: &'static [u8]| svg::Handle::from_memory(bytes);
     Icons {
         back: h(include_bytes!("../assets/icons/back.svg")),
+        panel: h(include_bytes!("../assets/icons/panel.svg")),
         dj: h(include_bytes!("../assets/icons/dj.svg")),
         home: h(include_bytes!("../assets/icons/home.svg")),
         search: h(include_bytes!("../assets/icons/search.svg")),

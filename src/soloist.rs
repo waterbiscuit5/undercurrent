@@ -58,6 +58,10 @@ impl Remote {
         self.send(flag("set_repeat_track", mode == "track"));
         self.send(flag("set_repeat_context", mode == "context"));
     }
+    /// Ask for the upcoming songs; the answer comes back as `queue_changed`.
+    pub fn get_queue(&self, limit: u32) {
+        self.send(json!({ "type": "command", "command": "get_queue", "limit": limit }));
+    }
     pub fn set_shuffle(&self, enabled: bool) {
         self.send(json!({ "type": "command", "command": "set_shuffle", "enabled": enabled }));
     }
