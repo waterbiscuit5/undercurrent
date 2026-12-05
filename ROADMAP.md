@@ -96,8 +96,11 @@ Order: name (later, not urgent) → in-app setup screen → Soloist handling →
   - Not yet read: developer.spotify.com/terms, /policy, /compliance-tips (may have branding/user rules)
 - Packages: Flatpak AND native apps for Windows, macOS (Apple Silicon only, matching Soloist) and Linux
   (user, 2026-12-05). Cross-platform gaps to fill:
-  - Media keys: MPRIS is Linux-only. Windows needs SMTC, macOS MPNowPlayingInfoCenter (souvlaki crate covers all three)
-  - Theme: noctalia.css is this machine only; others need a built-in default theme (maybe follow system dark/light)
+  - [ ] Media keys on Windows and macOS: MPRIS is Linux-only. Windows needs SMTC, macOS
+    MPNowPlayingInfoCenter (the souvlaki crate covers all three, so it could replace mpris.rs everywhere)
+  - [ ] Built-in default theme: colours come from noctalia.css, which only exists on this machine.
+    Everyone else needs a default theme (maybe follow the system's dark/light setting); keep reading
+    noctalia.css when it's there
   - Soloist runs as a systemd user service here; elsewhere Rustify must start/stop it itself
   - Paths: dirs crate already handles config/cache per OS
 - Name: note there's already an unrelated "rustify" Spotify client on GitHub (ItsSKYT/rustify, GPUI). Another reason to rename
