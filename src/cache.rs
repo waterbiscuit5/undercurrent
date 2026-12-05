@@ -21,6 +21,13 @@ pub struct Library {
     /// Home page entries (recently played), so Home shows instantly too.
     #[serde(default)]
     pub home: Vec<HomeEntry>,
+    /// What you've played (albums, playlists, ...), newest first, as seen by
+    /// Rustify; Spotify's own history misses most albums.
+    #[serde(default)]
+    pub played: Vec<HomeEntry>,
+    /// Recent searches, newest first.
+    #[serde(default)]
+    pub searches: Vec<String>,
 }
 
 fn path() -> Option<PathBuf> {

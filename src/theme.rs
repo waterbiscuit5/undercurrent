@@ -97,8 +97,13 @@ fn hex(s: &str) -> Option<Color> {
     Some(Color::from_rgb8((n >> 16) as u8, (n >> 8) as u8, n as u8))
 }
 
+/// Perceived brightness, 0 (black) to 1 (white).
+pub fn luminance(c: Color) -> f32 {
+    0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+}
+
 /// Blend `a` towards `b` by `t` (0 = a, 1 = b).
-fn mix(a: Color, b: Color, t: f32) -> Color {
+pub fn mix(a: Color, b: Color, t: f32) -> Color {
     Color::from_rgb(
         a.r + (b.r - a.r) * t,
         a.g + (b.g - a.g) * t,
