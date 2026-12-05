@@ -4169,29 +4169,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rustify"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "dirs",
- "env_logger",
- "futures-util",
- "iced",
- "image",
- "libc",
- "librespot-oauth",
- "log",
- "mpris-server",
- "reqwest 0.13.5",
- "serde",
- "serde_json",
- "strsim",
- "tokio",
- "tokio-tungstenite",
- "toml",
-]
-
-[[package]]
 name = "rustix"
 version = "0.38.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5245,6 +5222,29 @@ dependencies = [
  "memoffset",
  "tempfile",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "undercurrent"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dirs",
+ "env_logger",
+ "futures-util",
+ "iced",
+ "image",
+ "libc",
+ "librespot-oauth",
+ "log",
+ "mpris-server",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "strsim",
+ "tokio",
+ "tokio-tungstenite",
+ "toml",
 ]
 
 [[package]]

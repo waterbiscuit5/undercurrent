@@ -61,7 +61,7 @@ async fn online() -> bool {
 pub struct Config {
     pub client_id: String,
     pub soloist_ws: Option<String>,
-    /// Soloist's Spotify Connect name (default "Rustify").
+    /// Soloist's Spotify Connect name (default "Undercurrent").
     pub device_name: Option<String>,
     /// Last.fm API key, for "Because you listen to…" rows (optional).
     pub lastfm_api_key: Option<String>,
@@ -70,7 +70,7 @@ pub struct Config {
 pub fn load_config() -> Result<Config> {
     let path = dirs::config_dir()
         .context("no config dir")?
-        .join("rustify/config.toml");
+        .join("undercurrent/config.toml");
     let text = std::fs::read_to_string(&path).with_context(|| {
         format!(
             "couldn't read {}; create it with: client_id = \"<your Spotify app's Client ID>\"",
@@ -91,7 +91,7 @@ struct SavedToken {
 fn token_path() -> Result<PathBuf> {
     Ok(dirs::cache_dir()
         .context("no cache dir")?
-        .join("rustify/token.json"))
+        .join("undercurrent/token.json"))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -773,7 +773,7 @@ fn parse_playlist(p: &Value) -> Option<Playlist> {
 async fn fetch_token(client_id: &str) -> Result<Token> {
     let client = OAuthClientBuilder::new(client_id, REDIRECT_URI, SCOPES.to_vec())
         .open_in_browser()
-        .with_custom_message("<h1>Rustify is signed in. You can close this tab.</h1>")
+        .with_custom_message("<h1>Undercurrent is signed in. You can close this tab.</h1>")
         .build()?;
 
     let path = token_path()?;
@@ -781,7 +781,7 @@ async fn fetch_token(client_id: &str) -> Result<Token> {
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok());
 
-    // A login from an older Rustify may lack scopes we need now.
+    // A login from an older Undercurrent may lack scopes we need now.
     let saved = saved.filter(|s| SCOPES.iter().all(|w| s.scopes.iter().any(|h| h == w)));
 
     // Without internet the browser sign-in can't work either, and a failed

@@ -1,8 +1,8 @@
 //! MPRIS: Linux's shared "media player" interface on D-Bus.
 //!
 //! Registering here is what lets keyboard media keys, headphone buttons, the
-//! top bar and the desktop widget see and control Rustify. (Soloist doesn't
-//! register itself, so Rustify does it on its behalf.)
+//! top bar and the desktop widget see and control Undercurrent. (Soloist doesn't
+//! register itself, so Undercurrent does it on its behalf.)
 //!
 //! The mpris-server player is single-threaded, while iced runs its work across
 //! threads, so the player lives on its own thread and we talk to it through
@@ -119,10 +119,10 @@ async fn serve(
     mut updates: mpsc::UnboundedReceiver<Update>,
     cmds: mpsc::UnboundedSender<Command>,
 ) -> mpris_server::zbus::Result<()> {
-    // Bus name org.mpris.MediaPlayer2.rustify; desktop entry links it to rustify.desktop.
-    let player = Player::builder("rustify")
-        .identity("Rustify")
-        .desktop_entry("rustify")
+    // Bus name org.mpris.MediaPlayer2.undercurrent; desktop entry links it to undercurrent.desktop.
+    let player = Player::builder("undercurrent")
+        .identity("Undercurrent")
+        .desktop_entry("undercurrent")
         .can_raise(true)
         .can_play(true)
         .can_pause(true)
@@ -253,7 +253,7 @@ async fn apply(player: &Player, old: &State, new: &State) -> mpris_server::zbus:
     Ok(())
 }
 
-/// MPRIS track IDs are D-Bus object paths: spotify:track:ID -> /org/rustify/track/ID.
+/// MPRIS track IDs are D-Bus object paths: spotify:track:ID -> /org/undercurrent/track/ID.
 fn track_id(uri: &str) -> TrackId {
     let id: String = uri
         .rsplit(':')
@@ -265,5 +265,5 @@ fn track_id(uri: &str) -> TrackId {
     if id.is_empty() {
         return TrackId::NO_TRACK;
     }
-    TrackId::try_from(format!("/org/rustify/track/{id}")).unwrap_or(TrackId::NO_TRACK)
+    TrackId::try_from(format!("/org/undercurrent/track/{id}")).unwrap_or(TrackId::NO_TRACK)
 }

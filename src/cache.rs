@@ -1,4 +1,4 @@
-//! On-disk copy of your library, so Rustify opens instantly with the last
+//! On-disk copy of your library, so Undercurrent opens instantly with the last
 //! known playlists and songs, then refreshes them from Spotify in the background.
 
 use std::{collections::HashMap, path::PathBuf};
@@ -22,7 +22,7 @@ pub struct Library {
     #[serde(default)]
     pub home: Vec<HomeEntry>,
     /// What you've played (albums, playlists, ...), newest first, as seen by
-    /// Rustify; Spotify's own history misses most albums.
+    /// Undercurrent; Spotify's own history misses most albums.
     #[serde(default)]
     pub played: Vec<HomeEntry>,
     /// Recent searches, newest first.
@@ -40,7 +40,7 @@ pub struct Library {
 }
 
 fn path() -> Option<PathBuf> {
-    dirs::cache_dir().map(|d| d.join("rustify/library.json"))
+    dirs::cache_dir().map(|d| d.join("undercurrent/library.json"))
 }
 
 pub fn load() -> Option<Library> {

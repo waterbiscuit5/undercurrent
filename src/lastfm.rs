@@ -1,10 +1,10 @@
 //! Last.fm: "similar artists" and "similar songs", from millions of
-//! listeners' scrobbles. Spotify no longer gives apps like Rustify its
+//! listeners' scrobbles. Spotify no longer gives apps like Undercurrent its
 //! recommendations, so this is where "Because you listen to…" comes from.
-//! Results are names only; Rustify looks them up on Spotify to show and play.
+//! Results are names only; Undercurrent looks them up on Spotify to show and play.
 //!
 //! Needs a free API key (https://www.last.fm/api/account/create) in
-//! ~/.config/rustify/config.toml as `lastfm_api_key = "..."`.
+//! ~/.config/undercurrent/config.toml as `lastfm_api_key = "..."`.
 
 use anyhow::Result;
 use serde_json::Value;
