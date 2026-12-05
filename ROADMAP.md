@@ -81,7 +81,7 @@ Order: name (later, not urgent) → in-app setup screen → Soloist handling →
 
 First release (user aims for 2026-12-05 evening): Linux, build from source. Checklist:
 - [x] Pick a name: Undercurrent (crate, binary, app_id, MPRIS name, launcher, config/cache folders renamed)
-- [ ] Rewrite all commits' author email to the GitHub no-reply address BEFORE the first push
+- [x] Rewrite all commits' author email to the GitHub no-reply address (done 2026-12-05)
 - [ ] README: what it is + screenshot, Premium needed, own Spotify dev app/Client ID (redirect
       http://127.0.0.1:8888/callback), Soloist + API key (link the official downloads page, 90-day expiry),
       running Soloist (systemd unit example), config.toml, cargo build, "unofficial, not affiliated with Spotify"
