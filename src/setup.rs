@@ -243,7 +243,6 @@ pub fn view<'a>(s: &'a Setup, c: Colors, soloist_running: bool) -> Element<'a, M
     if !matches!(s.step, Step::Welcome | Step::Done) {
         nav = nav.push(button(text("Back").size(14)).padding([9, 18]).style(button::text).on_press(Msg::Back));
     }
-    nav = nav.push(space().width(Length::Fill));
     if s.step == Step::Soloist && !can_next {
         // Let people carry on and sort Soloist out later.
         nav = nav.push(
@@ -256,34 +255,34 @@ pub fn view<'a>(s: &'a Setup, c: Colors, soloist_running: bool) -> Element<'a, M
         _ => nav = nav.push(primary("Continue", can_next.then_some(Msg::Next))),
     }
 
-    let mut card = column![
-        row![
-            svg(LOGO.clone()).width(40).height(40),
-            column![
-                text(if number == 0 || number == 4 { String::new() } else { format!("Step {number} of 3") })
-                    .size(12)
-                    .color(c.fg_dim),
-                text(title).size(24),
-            ]
-            .spacing(2),
-        ]
-        .spacing(14)
-        .align_y(Alignment::Center),
-        body,
-    ]
-    .spacing(22)
-    .max_width(560);
+    // Logo, step and title stacked in the middle; everything below centred too.
+    let mut header = column![svg(LOGO.clone()).width(64).height(64)]
+        .spacing(6)
+        .align_x(Alignment::Center);
+    if (1..=3).contains(&number) {
+        header = header.push(text(format!("Step {number} of 3")).size(12).color(c.fg_dim));
+    }
+    header = header.push(text(title).size(26));
+    let mut card = column![header, body].spacing(24).width(Length::Fill).align_x(Alignment::Center);
     if !s.note.is_empty() {
-        card = card.push(text(&s.note).size(13).color(c.fg_dim));
+        card = card.push(centred(&s.note, 13.0, c.fg_dim));
     }
     card = card.push(nav);
 
-    let panel = container(card).padding(32).style(move |_| container::Style {
+    // A fixed-width card that's only as tall as what's in it.
+    let panel = container(card).width(CARD_W).padding(36).style(move |_| container::Style {
         background: Some(c.surface.into()),
         border: iced::Border { radius: 16.0.into(), width: 1.0, color: Color { a: 0.10, ..c.fg } },
         ..container::Style::default()
     });
     container(panel).center(Length::Fill).padding(24).into()
+}
+
+const CARD_W: f32 = 600.0;
+
+/// A line of text centred across the card.
+fn centred<'a>(s: &'a str, size: f32, color: Color) -> Element<'a, Msg> {
+    text(s).size(size).color(color).width(Length::Fill).center().into()
 }
 
 fn primary<'a>(label: &'a str, msg: Option<Msg>) -> Element<'a, Msg> {
@@ -315,15 +314,18 @@ fn secondary<'a>(label: &'a str, msg: Option<Msg>, c: Colors) -> Element<'a, Msg
 }
 
 fn para<'a>(s: &'a str, c: Colors) -> Element<'a, Msg> {
-    text(s).size(14).color(c.fg_dim).into()
+    centred(s, 14.0, c.fg_dim)
 }
 
-/// A numbered instruction line.
-fn item<'a>(n: usize, content: Element<'a, Msg>, c: Colors) -> Element<'a, Msg> {
-    row![text(format!("{n}.")).size(14).color(c.fg_dim).width(20), content]
-        .spacing(6)
-        .align_y(Alignment::Start)
-        .into()
+/// A numbered instruction: the line, centred, with anything that goes with it underneath.
+fn item<'a>(n: usize, line: &'a str, extra: Option<Element<'a, Msg>>, c: Colors) -> Element<'a, Msg> {
+    let mut col = column![text(format!("{n}. {line}")).size(14).color(c.fg).width(Length::Fill).center()]
+        .spacing(8)
+        .align_x(Alignment::Center);
+    if let Some(e) = extra {
+        col = col.push(e);
+    }
+    col.into()
 }
 
 /// A checklist mark: filled accent circle when done, faint ring when not.
@@ -348,13 +350,14 @@ fn welcome<'a>(c: Colors) -> Element<'a, Msg> {
               Spotify's own headless player, so the sound is the real thing.", c),
         para("Setup takes about five minutes. You'll need:", c),
         column![
-            item(1, text("Spotify Premium").size(14).into(), c),
-            item(2, text("A free Spotify developer app (we'll make one)").size(14).into(), c),
-            item(3, text("Spotify Soloist and its API key").size(14).into(), c),
+            centred("Spotify Premium", 14.0, c.fg),
+            centred("A free Spotify developer app (we'll make one)", 14.0, c.fg),
+            centred("Spotify Soloist and its API key", 14.0, c.fg),
         ]
         .spacing(6),
     ]
     .spacing(14)
+    .align_x(Alignment::Center)
     .into()
 }
 
@@ -370,11 +373,9 @@ fn spotify_app<'a>(s: &'a Setup, c: Colors) -> Element<'a, Msg> {
     column![
         para("Spotify lets each developer app have only a few users, so everyone uses their own. It's free.", c),
         column![
-            item(1, row![text("Open the developer dashboard and create an app").size(14), space().width(Length::Fill),
-                secondary("Open dashboard", Some(Msg::OpenUrl(DASHBOARD_URL)), c)]
-                .align_y(Alignment::Center).spacing(10).into(), c),
-            item(2, column![
-                text("Add this Redirect URI:").size(14),
+            item(1, "Open the developer dashboard and create an app",
+                Some(secondary("Open dashboard", Some(Msg::OpenUrl(DASHBOARD_URL)), c)), c),
+            item(2, "Add this Redirect URI:", Some(
                 row![
                     container(text(REDIRECT_URI).size(13).font(iced::Font::MONOSPACE))
                         .padding([6, 10])
@@ -384,22 +385,26 @@ fn spotify_app<'a>(s: &'a Setup, c: Colors) -> Element<'a, Msg> {
                             ..container::Style::default()
                         }),
                     secondary("Copy", Some(Msg::CopyRedirect), c),
-                ].spacing(8).align_y(Alignment::Center),
-            ].spacing(6).into(), c),
-            item(3, text("Tick \"Web API\", save, and copy the app's Client ID").size(14).into(), c),
+                ].spacing(8).align_y(Alignment::Center).into()), c),
+            item(3, "Tick \"Web API\", save, and copy the app's Client ID", None, c),
         ]
-        .spacing(12),
+        .spacing(18)
+        .align_x(Alignment::Center),
         column![
             text_input("Client ID", &s.client_id)
                 .on_input(Msg::ClientIdInput)
                 .on_submit_maybe(id_ok.then_some(Msg::Next))
                 .padding(10)
-                .size(14),
+                .size(14)
+                .align_x(Alignment::Center)
+                .width(360),
             text(hint).size(12).color(if id_ok { c.accent } else { c.fg_dim }),
         ]
-        .spacing(6),
+        .spacing(6)
+        .align_x(Alignment::Center),
     ]
-    .spacing(16)
+    .spacing(20)
+    .align_x(Alignment::Center)
     .into()
 }
 
@@ -414,7 +419,7 @@ fn soloist<'a>(s: &'a Setup, c: Colors, running: bool) -> Element<'a, Msg> {
         r.into()
     };
 
-    let mut list = column![].spacing(12);
+    let mut list = column![].spacing(12).width(400);
 
     // 1. Installed
     list = list.push(line(
@@ -476,9 +481,10 @@ fn soloist<'a>(s: &'a Setup, c: Colors, running: bool) -> Element<'a, Msg> {
     column![
         para("Soloist is Spotify's official player without a window. Undercurrent is the window; Soloist plays the sound.", c),
         list,
-        text("Soloist builds expire after 90 days; Undercurrent will remind you to update.").size(12).color(c.fg_dim),
+        centred("Soloist builds expire after 90 days, so you'll need to download a new one now and then.", 12.0, c.fg_dim),
     ]
     .spacing(18)
+    .align_x(Alignment::Center)
     .into()
 }
 
@@ -486,20 +492,20 @@ fn sign_in<'a>(s: &'a Setup, c: Colors) -> Element<'a, Msg> {
     column![
         para("Last step: sign in to Spotify in your browser, so Undercurrent can show your library. \
               It remembers you after this.", c),
-        row![
-            primary(if s.busy { "Waiting for the browser…" } else { "Sign in with Spotify" },
-                (!s.busy).then_some(Msg::SignIn)),
-        ],
+        primary(if s.busy { "Waiting for the browser…" } else { "Sign in with Spotify" },
+            (!s.busy).then_some(Msg::SignIn)),
     ]
     .spacing(18)
+    .align_x(Alignment::Center)
     .into()
 }
 
 fn done<'a>(c: Colors) -> Element<'a, Msg> {
     column![
         para("Everything's connected. Your library is loading in the background.", c),
-        row![space().width(Length::Fill), primary("Start listening", Some(Msg::Finish))],
+        primary("Start listening", Some(Msg::Finish)),
     ]
     .spacing(18)
+    .align_x(Alignment::Center)
     .into()
 }
