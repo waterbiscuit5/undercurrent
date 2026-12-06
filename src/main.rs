@@ -3518,13 +3518,8 @@ fn playlist_item(p: &Playlist) -> HomeItem {
 
 /// "Good morning/afternoon/evening", from the local hour.
 fn greeting() -> String {
-    // No date crate needed: ask the C library for the local hour.
-    let hour = {
-        let now = unsafe { libc::time(std::ptr::null_mut()) };
-        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-        unsafe { libc::localtime_r(&now, &mut tm) };
-        tm.tm_hour
-    };
+    use chrono::Timelike;
+    let hour = chrono::Local::now().hour();
     match hour {
         5..=11 => "Good morning",
         12..=17 => "Good afternoon",

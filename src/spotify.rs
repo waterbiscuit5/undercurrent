@@ -809,8 +809,12 @@ async fn fetch_token(client_id: &str) -> Result<Token> {
                 scopes: SCOPES.iter().map(|s| s.to_string()).collect(),
             })?,
         )?;
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        // Only you can read the login (Windows already keeps it private to your user folder).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        }
     }
 
     Ok(Token {

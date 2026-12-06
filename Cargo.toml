@@ -12,10 +12,9 @@ dirs = "7.0.0"
 env_logger = "0.11.12"
 futures-util = "0.3.34"
 iced = { version = "0.14", features = ["tokio", "image", "svg"] }
-libc = "0.2.191"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 librespot-oauth = { version = "0.8", default-features = false, features = ["rustls-tls-native-roots"] }
 log = "0.4.35"
-mpris-server = { version = "0.11", features = ["tokio"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -26,3 +25,7 @@ toml = "1.2.3"
 # Decoding cover art to pick the now-playing panel's colour ("image" clashes
 # with iced's image widget, hence the rename).
 imgdecode = { package = "image", version = "0.25", default-features = false, features = ["jpeg", "png"] }
+
+# Media keys and now-playing via D-Bus (Linux only).
+[target.'cfg(target_os = "linux")'.dependencies]
+mpris-server = { version = "0.11", features = ["tokio"] }
