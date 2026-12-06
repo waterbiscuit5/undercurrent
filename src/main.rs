@@ -577,7 +577,8 @@ impl App {
         let app = self;
         // Show the last known library straight away; it refreshes after sign-in.
         if let Some(lib) = cache::load() {
-            app.library_ready = true;
+            // An expired cache comes back with only your searches: still load first.
+            app.library_ready = !lib.playlists.is_empty() || lib.liked.is_some();
             app.set_playlists(lib.playlists);
             if let Some(liked) = lib.liked {
                 app.liked = liked.iter().map(|t| t.uri.clone()).collect();
@@ -4274,6 +4275,17 @@ async fn prune_image_cache() {
             files.push((m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len(), e.path()));
         }
     }
+    // Covers are Spotify content too: none older than the library cache's limit.
+    let cutoff = SystemTime::now() - Duration::from_millis(cache::MAX_AGE_MS);
+    let mut kept = Vec::with_capacity(files.len());
+    for f in files {
+        if f.0 < cutoff {
+            let _ = tokio::fs::remove_file(&f.2).await;
+        } else {
+            kept.push(f);
+        }
+    }
+    let mut files = kept;
     let mut total: u64 = files.iter().map(|f| f.1).sum();
     files.sort(); // oldest first
     for (_, len, path) in files {
