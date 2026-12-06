@@ -161,6 +161,11 @@ enum Msg {
     UpdateRestart,
     /// Something on the settings page.
     Settings(settings::Msg),
+    /// Notice bar buttons.
+    StartSoloist,
+    SoloistStarted(Result<String, String>),
+    RetrySignIn,
+    OpenSetup,
     /// "Check for updates" on the settings page got an answer.
     ManualUpdateChecked(Result<Option<update::Release>, String>),
     /// Clicked a track: play it and carry on through its list.
@@ -412,6 +417,16 @@ struct App {
     /// A newer release, if there is one, and how far installing it has got.
     update: Option<update::Release>,
     update_state: UpdateState,
+    /// When Soloist's connection dropped (Unix ms), to warn only if it stays down.
+    soloist_down_since: Option<u64>,
+    /// Spotify can't be reached at all (sign-in keeps retrying).
+    offline: bool,
+    /// Signing in failed for a reason other than being offline.
+    sign_in_error: Option<String>,
+    /// Starting Soloist from the notice bar is in progress.
+    starting_soloist: bool,
+    /// When `status` last changed (Unix ms); short messages fade after a few seconds.
+    status_at: u64,
     now: NowPlaying,
     cover: Option<(String, image::Handle)>,
     /// Upcoming songs (from Soloist's queue_changed).
@@ -549,7 +564,11 @@ impl App {
     }
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
+        let before = self.status.clone();
         let task = self.handle(msg);
+        if self.status != before {
+            self.status_at = now_ms();
+        }
         self.sync_mpris();
         Task::batch([task, self.fetch_row_thumbs()])
     }
@@ -674,6 +693,8 @@ impl App {
     fn handle(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::SignedIn(Ok(api)) => {
+                self.offline = false;
+                self.sign_in_error = None;
                 if let Some(s) = &mut self.setup {
                     s.busy = false;
                     s.note.clear();
@@ -703,15 +724,45 @@ impl App {
             }
             Msg::SignedIn(Err(e)) if e.starts_with(spotify::OFFLINE) => {
                 // No internet yet (e.g. just woke up): keep trying quietly.
-                self.status = "Waiting for internet…".into();
+                self.offline = true;
+                if self.status == "Signing in…" {
+                    self.status.clear();
+                }
                 return sign_in_task(self.client_id.clone(), Duration::from_secs(5));
             }
             Msg::SignedIn(Err(e)) => {
+                log::warn!("sign-in failed: {e}");
+                self.offline = false;
                 if let Some(s) = &mut self.setup {
                     s.busy = false;
                     s.note = format!("Sign-in didn't work: {e}. Check the Client ID and the Redirect URI, then try again.");
                 }
-                self.status = format!("Sign-in failed: {e}");
+                self.status.clear();
+                self.sign_in_error = Some(e);
+            }
+            Msg::StartSoloist => {
+                let Some(bin) = setup::check().binary else {
+                    return self.handle(Msg::OpenSetup);
+                };
+                self.starting_soloist = true;
+                return Task::perform(setup::start_soloist(bin), Msg::SoloistStarted);
+            }
+            Msg::SoloistStarted(r) => {
+                self.starting_soloist = false;
+                if let Err(e) = r {
+                    log::warn!("starting Soloist: {e}");
+                    self.status = format!("Couldn't start Soloist: {e}");
+                }
+            }
+            Msg::RetrySignIn => {
+                self.sign_in_error = None;
+                self.status = "Signing in…".into();
+                return sign_in_task(self.client_id.clone(), Duration::ZERO);
+            }
+            Msg::OpenSetup => {
+                let mut s = setup::Setup::new(self.client_id.clone());
+                s.step = setup::Step::SpotifyApp;
+                self.setup = Some(s);
             }
             Msg::Setup(m) => return self.on_setup(m),
             Msg::UpdateChecked(Ok(release)) => {
@@ -775,7 +826,7 @@ impl App {
                 // Playlists can fill the home grid, and the sidebar shows their covers.
                 return Task::batch([self.fetch_home_images(), self.fetch_playlist_images()]);
             }
-            Msg::PlaylistsLoaded(Err(e)) => self.status = format!("Couldn't load playlists: {e}"),
+            Msg::PlaylistsLoaded(Err(e)) => self.status = friendly("load your playlists", &e),
             Msg::SavedAlbumsLoaded(Ok(albums)) => {
                 self.saved_albums = albums;
                 self.save_cache();
@@ -831,7 +882,7 @@ impl App {
                             self.save_cache();
                         }
                     }
-                    Err(e) => self.status = format!("Couldn't load tracks: {e}"),
+                    Err(e) => self.status = friendly("load the songs", &e),
                 }
             }
             Msg::AlbumLoaded(id, result) => {
@@ -841,7 +892,7 @@ impl App {
                         self.tracks.insert(Source::Album(id.clone()), album.tracks.clone());
                         self.albums.insert(id, album);
                     }
-                    Err(e) => self.status = format!("Couldn't load album: {e}"),
+                    Err(e) => self.status = friendly("load the album", &e),
                 }
             }
             Msg::ArtistLoaded(id, result) => {
@@ -866,7 +917,7 @@ impl App {
                             return Task::perform(fetch_image(url), move |r| Msg::ArtistImage(id.clone(), r));
                         }
                     }
-                    Err(e) => self.status = format!("Couldn't load artist: {e}"),
+                    Err(e) => self.status = friendly("load the artist", &e),
                 }
             }
             Msg::SearchLoaded(q, result) => {
@@ -886,7 +937,7 @@ impl App {
                         self.searches.insert(q, r);
                         return self.fetch_images(urls);
                     }
-                    Err(e) => self.status = format!("Search failed: {e}"),
+                    Err(e) => self.status = friendly("search", &e),
                 }
             }
             Msg::SearchInput(s) => self.search_input = s,
@@ -932,7 +983,7 @@ impl App {
                             r.get_queue(QUEUE_LEN);
                             self.status = "Added to queue".into();
                         }
-                        None => self.status = "Not connected to Soloist".into(),
+                        None => self.status = "Soloist isn't running, so there's no queue to add to".into(),
                     },
                     MenuAction::Go(view) => return self.navigate(view),
                     MenuAction::AddToPlaylist(source, index) => {
@@ -965,7 +1016,7 @@ impl App {
             Msg::LikeDone(t, liked, Err(e)) => {
                 // Undo what the button already showed.
                 self.mark_liked(&t, !liked);
-                self.status = format!("Couldn't {} it: {e}", if liked { "like" } else { "unlike" });
+                self.status = friendly(if liked { "like it" } else { "unlike it" }, &e);
             }
             Msg::OpenPicker(source, index) => {
                 if let Some(t) = self.tracks.get(&source).and_then(|l| l.get(index)) {
@@ -1006,7 +1057,7 @@ impl App {
                             self.save_cache();
                         }
                     }
-                    Err(e) => self.status = format!("Couldn't add to {name}: {e}"),
+                    Err(e) => self.status = friendly(&format!("add it to {name}"), &e),
                 }
             }
             Msg::UserId(Ok((id, name))) => {
@@ -1017,14 +1068,14 @@ impl App {
             Msg::PlayTrack(source, index) => return self.play_track(source, index),
             Msg::PlayTrackFailed(uri, e) => {
                 log::warn!("Web API play failed: {e}");
-                self.status = format!("Couldn't start the playlist from there ({e}), playing just the song");
+                self.status = "Couldn't start the playlist from that song, so playing just the song".into();
                 if let Some(r) = &self.remote {
                     r.play_uri(&uri);
                 }
             }
             Msg::PlayUri(uri) => match &self.remote {
                 Some(r) => r.play_uri(&uri),
-                None => self.status = "Not connected to Soloist".into(),
+                None => self.status = "Soloist isn't running, so nothing can play".into(),
             },
             Msg::Soloist(ev) => return self.on_soloist(ev),
             Msg::Mpris(ev) => return self.on_mpris(ev),
@@ -1066,7 +1117,7 @@ impl App {
                         self.save_cache();
                         return self.fetch_home_images();
                     }
-                    Err(e) => self.status = format!("Couldn't load home: {e}"),
+                    Err(e) => self.status = friendly("load Home", &e),
                 }
             }
             Msg::ImageLoaded(url, result) => {
@@ -1092,6 +1143,9 @@ impl App {
                 }
             }
             Msg::CheckTheme => {
+                if !self.status.is_empty() && now_ms().saturating_sub(self.status_at) > STATUS_FADE_MS {
+                    self.status.clear();
+                }
                 // Wallpaper or accent colour changed?
                 let (colors, source) = theme::current();
                 if colors != self.colors {
@@ -1160,26 +1214,26 @@ impl App {
             soloist::Event::Connected(remote) => {
                 remote.get_queue(QUEUE_LEN);
                 self.remote = Some(remote);
-                if self.status.starts_with("Not connected") || self.status.starts_with("Soloist:") {
-                    self.status.clear();
-                }
+                self.soloist_down_since = None;
             }
             soloist::Event::Disconnected(reason) => {
+                // The notice bar says so if it stays down; details go to the log.
+                if self.soloist_down_since.is_none() {
+                    log::warn!("Soloist connection: {reason}");
+                    self.soloist_down_since = Some(now_ms());
+                }
                 self.remote = None;
                 self.now.playing = false;
-                self.status = format!("Not connected to Soloist: {reason}");
             }
             soloist::Event::Message(v) => {
                 match v["type"].as_str() {
                     Some("error") => {
-                        self.status = format!("Soloist: {}", v["message"].as_str().unwrap_or("error"));
+                        let msg = v["message"].as_str().unwrap_or("error");
+                        log::warn!("Soloist error: {msg}");
+                        self.status = format!("Soloist couldn't do that ({msg})");
                     }
                     Some("auth_state") if v["logged_in"] == true => self.soloist_unlinked = false,
-                    Some("auth_state") if v["logged_in"] == false => {
-                        self.soloist_unlinked = true;
-                        self.status =
-                            "Soloist isn't logged in; pick \"Undercurrent\" once from the Spotify app".into();
-                    }
+                    Some("auth_state") if v["logged_in"] == false => self.soloist_unlinked = true,
                     Some("queue_changed") => {
                         self.queue = v["upcoming"]
                             .as_array()
@@ -1938,8 +1992,11 @@ impl App {
         // The sidebar and now-playing panel run the full height of the window;
         // the top bar (home + search) sits over the middle column only.
         let mut middle = column![self.top_bar(), self.page()].height(Length::Fill);
+        if let Some(bar) = self.notice_bar() {
+            middle = middle.push(bar);
+        }
         if !self.status.is_empty() {
-            middle = middle.push(container(text(&self.status).size(12)).padding([4, 12]));
+            middle = middle.push(container(text(&self.status).size(12).color(self.colors.fg_dim)).padding([4, 12]));
         }
         let mut layout = row![self.sidebar(), rule::vertical(1), middle].height(Length::Fill);
         if let Some(panel) = self.now_panel() {
@@ -2185,6 +2242,69 @@ impl App {
         )
         .padding([10, 16])
         .into()
+    }
+
+    /// A bar for problems that stop Undercurrent working, worded plainly, with a
+    /// button to fix it where there is one. Only the most important one shows.
+    fn notice_bar(&self) -> Option<Element<'_, Msg>> {
+        let c = self.colors;
+        let soloist_down = self
+            .soloist_down_since
+            .is_some_and(|t| now_ms().saturating_sub(t) > SOLOIST_GRACE_MS);
+        let mut buttons: Vec<(&str, Option<Msg>)> = Vec::new();
+        let message: String = if self.offline {
+            "No internet connection. Undercurrent will reconnect by itself.".into()
+        } else if let Some(e) = &self.sign_in_error {
+            buttons.push(("Sign in again", Some(Msg::RetrySignIn)));
+            buttons.push(("Open setup", Some(Msg::OpenSetup)));
+            if e.contains("INVALID_CLIENT") || e.contains("invalid_client") {
+                "Spotify didn't recognise the Client ID. Check it in setup.".into()
+            } else {
+                "Couldn't sign in to Spotify.".into()
+            }
+        } else if soloist_down {
+            let checks = setup::check();
+            if checks.binary.is_none() {
+                buttons.push(("Open setup", Some(Msg::OpenSetup)));
+                "Spotify Soloist isn't installed, so nothing can play.".into()
+            } else {
+                let label = if self.starting_soloist { "Starting…" } else { "Start Soloist" };
+                buttons.push((label, (!self.starting_soloist).then_some(Msg::StartSoloist)));
+                buttons.push(("Open setup", Some(Msg::OpenSetup)));
+                "Spotify Soloist isn't running, so nothing can play.".into()
+            }
+        } else if self.soloist_unlinked && self.remote.is_some() {
+            format!(
+                "Soloist isn't linked to your Spotify account yet. Open Spotify on your phone, tap the devices button and pick \"{}\" once.",
+                self.device_name
+            )
+        } else {
+            return None;
+        };
+
+        let mut bar = row![text(message).size(13).width(Length::Fill)].spacing(8).align_y(Alignment::Center);
+        for (label, msg) in buttons {
+            bar = bar.push(
+                button(text(label).size(12))
+                    .padding([5, 12])
+                    .style(move |_, st| button::Style {
+                        background: Some(
+                            Color { a: if matches!(st, button::Status::Hovered) { 0.22 } else { 0.12 }, ..c.fg }.into(),
+                        ),
+                        text_color: c.fg,
+                        border: iced::Border { radius: 14.0.into(), ..Default::default() },
+                        ..button::Style::default()
+                    })
+                    .on_press_maybe(msg),
+            );
+        }
+        // Inner padding on the tinted box, then a margin around it.
+        let boxed = container(bar).padding([8, 14]).style(move |_| container::Style {
+            background: Some(Color { a: 0.16, ..c.danger }.into()),
+            border: iced::Border { radius: 10.0.into(), width: 1.0, color: Color { a: 0.35, ..c.danger } },
+            ..container::Style::default()
+        });
+        Some(container(boxed).padding(Padding { left: 12.0, right: 12.0, top: 0.0, bottom: 6.0 }).into())
     }
 
     /// The top bar's update pill: what it says follows the update's progress.
@@ -3773,6 +3893,35 @@ fn sign_in_task(client_id: String, delay: Duration) -> Task<Msg> {
         },
         |r| Msg::SignedIn(r.map_err(|e| format!("{e:#}"))),
     )
+}
+
+/// Short status messages fade after this long.
+const STATUS_FADE_MS: u64 = 6000;
+
+/// Soloist has to be gone this long before the notice bar says so (it
+/// reconnects within a couple of seconds after a restart or at startup).
+const SOLOIST_GRACE_MS: u64 = 5000;
+
+/// A plain-language version of an error for the status line ("Couldn't load
+/// the album: Spotify is having trouble…"). The full error goes to the log.
+fn friendly(action: &str, e: &str) -> String {
+    log::warn!("couldn't {action}: {e}");
+    let why = if let Some(rest) = e.split("for another ").nth(1) {
+        format!("Spotify asked Undercurrent to slow down. Try again in {}", rest.trim())
+    } else if e.contains("error sending request") || e.contains("dns") || e.contains(spotify::OFFLINE) {
+        "can't reach Spotify. Check your internet connection".into()
+    } else if e.contains("401") {
+        "Spotify signed you out. Restart Undercurrent to sign in again".into()
+    } else if e.contains("403") {
+        "Spotify doesn't let apps like Undercurrent do that".into()
+    } else if e.contains("404") {
+        "Spotify couldn't find it".into()
+    } else if e.contains(" 5") && (e.contains("500") || e.contains("502") || e.contains("503")) {
+        "Spotify is having trouble right now. Try again in a bit".into()
+    } else {
+        "something went wrong. Try again in a moment".into()
+    };
+    format!("Couldn't {action}: {why}.")
 }
 
 /// Cover size at the top of playlist/album pages (Spotify's is ~232).
