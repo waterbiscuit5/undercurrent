@@ -138,7 +138,9 @@ First release (user aims for 2026-12-05 evening): Linux, build from source. Chec
   kdeglobals / GNOME gsettings only when running that desktop; Windows registry DWM AccentColor; macOS
   AppleAccentColor) turned into a dark palette, else Harbor. Re-checked every 3 s. Tested on Linux with unit
   tests; Windows/macOS untested. Always dark (light mode not supported)
-- [ ] Setup for non-technical people (later; user 2026-12-05): keep the real terms (Client ID, API key) so
+- Audience (user, 2026-12-05): people finding it on GitHub, so at least mildly technical. Setup can use the
+  real terms; plain-language extras are a bonus, not a must
+- [ ] Setup for non-technical people (later, low priority; user 2026-12-05): keep the real terms (Client ID, API key) so
   technical people can match Spotify's site, but balance with plain explanations/screenshots. Test: give the
   .dmg to a non-technical friend with a Mac + Premium and watch without helping
 - [x] Friendly errors (2026-12-05): notice bar for blocking problems (offline; sign-in failed [Sign in again]
