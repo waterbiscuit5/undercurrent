@@ -609,7 +609,25 @@ impl Api {
         self.not_blocked(&key)?;
         let token = self.access_token().await?;
         let req = if liked { self.http.put(&url) } else { self.http.delete(&url) };
-        let resp = req.bearer_auth(token).send().await?;
+        // No body, but Spotify answers 411 Length Required without the header.
+        let resp = req.bearer_auth(token).header(reqwest::header::CONTENT_LENGTH, 0).send().await?;
+        self.check(resp, key).await?;
+        Ok(())
+    }
+
+    /// Remove every copy of a song from a playlist (DELETE `/items`).
+    pub async fn remove_from_playlist(&self, playlist_id: &str, uri: &str) -> Result<()> {
+        let url = format!("{API}/playlists/{playlist_id}/items");
+        let key = endpoint_key(&url);
+        self.not_blocked(&key)?;
+        let token = self.access_token().await?;
+        let resp = self
+            .http
+            .delete(&url)
+            .bearer_auth(token)
+            .json(&serde_json::json!({ "items": [{ "uri": uri }] }))
+            .send()
+            .await?;
         self.check(resp, key).await?;
         Ok(())
     }

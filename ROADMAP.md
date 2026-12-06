@@ -87,7 +87,7 @@ First release (user aims for 2026-12-05 evening): Linux, build from source. Chec
       running Soloist (systemd unit example), config.toml, cargo build, "unofficial, not affiliated with Spotify"
 - [x] LICENSE: MIT, Copyright (c) 2026 waterbiscuit5
 - [x] Cargo.toml description, license, authors
-- [ ] Test ♥, + and Add to playlist once
+- [x] Test ♥, + and Add to playlist (2026-12-06, on Windows; ♥ needed a Content-Length fix. The + picker is now a checklist like Spotify's: click to add or remove; right-click has "Remove from this playlist")
 - [ ] Skim ROADMAP.md for personal notes (school Wi-Fi, laptop details) before it goes public
 - Later: read Spotify Developer Terms/Policy before announcing it anywhere
 
@@ -130,7 +130,7 @@ First release (user aims for 2026-12-05 evening): Linux, build from source. Chec
   systemd-run so a launcher's unit doesn't take the new copy down with it). Windows opens the new installer,
   macOS the new .dmg; AUR/Flatpak/source builds just point to the release. Tested end to end with a fake
   release (UNDERCURRENT_UPDATE_URL env var points it elsewhere). No signature check: HTTPS from GitHub only
-- [ ] Soloist expiry: read the build date (`soloist --version`), warn ~2 weeks before the 90 days, link/download the new build
+- [x] Soloist expiry: read the build date (`soloist --version`), warn ~2 weeks before the 90 days, link/download the new build
 - [x] Settings page (src/settings.rs, gear in the top bar, 2026-12-05): theme (Match my desktop / Harbor, saved as
   config theme = "harbor"), Soloist running/linked + run setup again, cover cache size + clear, signed-in
   account + sign out, version + check for updates, GitHub/licence links, "unofficial" note
@@ -154,7 +154,7 @@ First release (user aims for 2026-12-05 evening): Linux, build from source. Chec
   (user, 2026-12-05). Cross-platform gaps to fill:
   - [x] Make it compile on Windows/macOS: mpris-server gated to Linux (stub subscription elsewhere), libc
     replaced by chrono, token file chmod is unix-only (2026-12-05; untested until CI runs)
-  - [ ] Setup's "start Soloist" uses systemd (Linux only); Windows/macOS need their own way to run it
+  - [x] Start Soloist on Windows and macOS (Windows done; macOS LaunchAgent written, untested)
   - [x] Media keys on Windows and macOS (2026-12-05): souvlaki (Windows SMTC with the window's HWND, macOS
     Now Playing) in mpris.rs's `os` module, same State/Command channels as MPRIS; Linux keeps mpris-server.
     Windows: tested on a Windows PC 2026-12-05 (overlay, cover, buttons work). macOS: untested (no Mac with Premium)
