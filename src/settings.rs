@@ -25,8 +25,8 @@ pub enum Msg {
 /// Everything the page shows, gathered by the app.
 pub struct Info<'a> {
     pub harbor: bool,
-    /// Desktop (Noctalia) colours exist to follow.
-    pub desktop_colors: bool,
+    /// Where the desktop's colours would come from, if it has any.
+    pub desktop_source: Option<&'a str>,
     pub soloist_running: bool,
     pub soloist_linked: bool,
     pub account: Option<&'a str>,
@@ -141,10 +141,9 @@ pub fn view<'a>(i: Info<'a>, c: Colors) -> Element<'a, Msg> {
         "APPEARANCE",
         vec![line(
             "Theme".into(),
-            Some(if i.desktop_colors {
-                "Match your desktop's colours (Noctalia), or always use Harbor's navy and blue".into()
-            } else {
-                "No desktop colours found (Noctalia), so Undercurrent uses Harbor".into()
+            Some(match i.desktop_source {
+                Some(src) => format!("Match your desktop (colours from {src}), or always use Harbor's navy and blue"),
+                None => "Your desktop doesn't share a theme colour, so Undercurrent uses Harbor's navy and blue".into(),
             }),
             choice([("Match my desktop", !i.harbor, Msg::SetHarbor(false)), ("Harbor", i.harbor, Msg::SetHarbor(true))], c),
             c,
