@@ -427,6 +427,8 @@ struct App {
     setup: Option<setup::Setup>,
     /// Soloist said it isn't logged in to a Spotify account.
     soloist_unlinked: bool,
+    /// Soloist said it's logged in to Spotify (linked), over its connection.
+    soloist_logged_in: bool,
     /// A newer release, if there is one, and how far installing it has got.
     update: Option<update::Release>,
     update_state: UpdateState,
@@ -1248,8 +1250,14 @@ impl App {
                         log::warn!("Soloist error: {msg}");
                         self.status = format!("Soloist couldn't do that ({msg})");
                     }
-                    Some("auth_state") if v["logged_in"] == true => self.soloist_unlinked = false,
-                    Some("auth_state") if v["logged_in"] == false => self.soloist_unlinked = true,
+                    Some("auth_state") if v["logged_in"] == true => {
+                        self.soloist_unlinked = false;
+                        self.soloist_logged_in = true;
+                    }
+                    Some("auth_state") if v["logged_in"] == false => {
+                        self.soloist_unlinked = true;
+                        self.soloist_logged_in = false;
+                    }
                     Some("queue_changed") => {
                         self.queue = v["upcoming"]
                             .as_array()
@@ -1467,6 +1475,7 @@ impl App {
     fn on_setup(&mut self, m: setup::Msg) -> Task<Msg> {
         use setup::{Msg as M, Step};
         let unlinked = self.soloist_unlinked;
+        let logged_in = self.soloist_logged_in && self.remote.is_some();
         let running = self.remote.is_some();
         let Some(s) = &mut self.setup else { return Task::none() };
         // Start Soloist without a click once it's installed and has its key.
@@ -1480,9 +1489,12 @@ impl App {
                 _ => Task::none(),
             }
         };
+        // Files on disk say what's set up; Soloist itself (once running) is the
+        // final word on being linked, and a key that was just saved counts.
         let recheck = |s: &mut setup::Setup| {
             s.checks = setup::check();
-            s.checks.linked &= !unlinked;
+            s.checks.key_saved |= s.key_saved_now;
+            s.checks.linked = (s.checks.linked && !unlinked) || logged_in;
         };
         match m {
             M::Next => match s.step {
@@ -1529,6 +1541,7 @@ impl App {
                 match r {
                     Ok(()) => {
                         s.api_key.clear();
+                        s.key_saved_now = true;
                         s.note = "Key saved.".into();
                         recheck(s);
                         return auto_start(s);
@@ -2647,7 +2660,8 @@ impl App {
                         harbor: theme::force_harbor() || self.theme_source.is_none(),
                         desktop_source: self.theme_source,
                         soloist_running: self.remote.is_some(),
-                        soloist_linked: !self.soloist_unlinked && setup::soloist_linked(),
+                        soloist_linked: self.soloist_logged_in
+                            || (!self.soloist_unlinked && setup::soloist_linked()),
                         account: self.user_name.as_deref().filter(|_| self.api.is_some()),
                         cache_bytes: self.cache_bytes,
                         update_note: &self.update_note,
