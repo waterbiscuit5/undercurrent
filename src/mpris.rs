@@ -8,6 +8,7 @@
 //! threads, so the player lives on its own thread and we talk to it through
 //! channels: `State` snapshots go in, `Command`s (button presses) come out.
 
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
 use iced::Subscription;
