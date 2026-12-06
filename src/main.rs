@@ -56,6 +56,10 @@ fn platform_window() -> iced::window::settings::PlatformSpecific {
     iced::window::settings::PlatformSpecific::default()
 }
 
+/// Figtree (OFL, bundled in assets/fonts), used everywhere instead of the
+/// system font. Bold text uses the same family with weight Bold.
+pub const UI_FONT: Font = Font::with_name("Figtree");
+
 fn main() -> iced::Result {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("undercurrent=info"))
         .init();
@@ -64,6 +68,9 @@ fn main() -> iced::Result {
         .title("Undercurrent")
         .theme(|app: &App| app.colors.theme())
         .subscription(App::subscription)
+        .font(include_bytes!("../assets/fonts/Figtree-Regular.ttf").as_slice())
+        .font(include_bytes!("../assets/fonts/Figtree-Bold.ttf").as_slice())
+        .default_font(UI_FONT)
         .window(iced::window::Settings {
             size: iced::Size::new(1100.0, 720.0),
             platform_specific: platform_window(),
@@ -162,6 +169,8 @@ enum Msg {
     /// The player bar's +: pick a playlist for the current song.
     OpenPickerNow,
     ClosePicker,
+    /// Clicked the `--loading` preview: carry on to the player.
+    EndLoadingPreview,
     /// Clicked a playlist (by id) in the picker: add the song, or take it out
     /// if it's already there.
     TogglePlaylist(String),
@@ -441,6 +450,11 @@ struct App {
     device_draft: String,
     /// First-run setup, shown instead of the player until it's done.
     setup: Option<setup::Setup>,
+    /// The library is on screen (from the disk cache or Spotify); until then
+    /// the loading screen shows instead of an empty player.
+    library_ready: bool,
+    /// `--loading`: keep the loading screen up until clicked, to look at it.
+    preview_loading: bool,
     /// Soloist said it isn't logged in to a Spotify account.
     soloist_unlinked: bool,
     /// Soloist said it's logged in to Spotify (linked), over its connection.
@@ -521,6 +535,7 @@ impl App {
             colors: theme::current().0,
             theme_source: theme::current().1,
             history: vec![View::Home],
+            preview_loading: std::env::args().any(|a| a == "--loading"),
             ..Self::default()
         };
         match config {
@@ -550,6 +565,7 @@ impl App {
         let app = self;
         // Show the last known library straight away; it refreshes after sign-in.
         if let Some(lib) = cache::load() {
+            app.library_ready = true;
             app.set_playlists(lib.playlists);
             if let Some(liked) = lib.liked {
                 app.liked = liked.iter().map(|t| t.uri.clone()).collect();
@@ -597,7 +613,7 @@ impl App {
         if self.setup.as_ref().is_some_and(|s| s.step == setup::Step::Soloist) {
             subs.push(iced::time::every(Duration::from_secs(2)).map(|_| Msg::Setup(setup::Msg::Recheck)));
         }
-        if now_ms().saturating_sub(self.tint_since) < TINT_FADE_MS {
+        if now_ms().saturating_sub(self.tint_since) < TINT_FADE_MS || self.showing_loading_screen() {
             subs.push(iced::time::every(Duration::from_millis(16)).map(|_| Msg::Animate));
         }
         if self.now.playing {
@@ -886,13 +902,17 @@ impl App {
                 return iced::exit();
             }
             Msg::PlaylistsLoaded(Ok(p)) => {
+                self.library_ready = true;
                 self.set_playlists(p);
                 self.status.clear();
                 self.save_cache();
                 // Playlists can fill the home grid, and the sidebar shows their covers.
                 return Task::batch([self.fetch_home_images(), self.fetch_playlist_images()]);
             }
-            Msg::PlaylistsLoaded(Err(e)) => self.status = friendly("load your playlists", &e),
+            Msg::PlaylistsLoaded(Err(e)) => {
+                self.library_ready = true; // show the player and the error rather than spin forever
+                self.status = friendly("load your playlists", &e);
+            }
             Msg::SavedAlbumsLoaded(Ok(albums)) => {
                 self.saved_albums = albums;
                 self.save_cache();
@@ -1096,6 +1116,7 @@ impl App {
                 }
             }
             Msg::ClosePicker => self.picker = None,
+            Msg::EndLoadingPreview => self.preview_loading = false,
             Msg::TogglePlaylist(id) => {
                 // The picker stays open, like Spotify's, so several can be ticked.
                 let Some(t) = self.picker.as_ref().map(|p| p.track.clone()) else { return Task::none() };
@@ -1885,7 +1906,7 @@ impl App {
         let title_el = || -> Element<'a, Msg> {
             container(text(title.clone()).size(18).color(c.fg).font(Font {
                 weight: iced::font::Weight::Bold,
-                ..Font::DEFAULT
+                ..UI_FONT
             }))
             .padding([8, 0])
             .into()
@@ -2162,6 +2183,9 @@ impl App {
         if let Some(s) = &self.setup {
             return setup::view(s, self.colors, self.remote.is_some()).map(Msg::Setup);
         }
+        if self.showing_loading_screen() {
+            return self.loading_screen();
+        }
         // The sidebar and now-playing panel run the full height of the window;
         // the top bar (home + search) sits over the middle column only.
         let mut middle = column![self.top_bar(), self.page()].height(Length::Fill);
@@ -2194,6 +2218,84 @@ impl App {
             Some(menu) => stack![base, menu].into(),
             None => base.into(),
         }
+    }
+
+    /// Only on a launch with nothing cached (first run, or after clearing the
+    /// cache); otherwise the last known library shows straight away.
+    fn showing_loading_screen(&self) -> bool {
+        self.setup.is_none() && (!self.library_ready || self.preview_loading)
+    }
+
+    /// The app icon, the name, what's happening, and a sliding bar. Problems
+    /// (offline, sign-in failed) show underneath with their fix buttons.
+    fn loading_screen(&self) -> Element<'_, Msg> {
+        let c = self.colors;
+        let what = if self.offline {
+            "Waiting for the internet…"
+        } else if self.sign_in_error.is_some() {
+            "Couldn't sign in"
+        } else if self.api.is_some() {
+            "Loading your library…"
+        } else {
+            "Signing in…"
+        };
+
+        // Indeterminate bar: a short pill gliding back and forth along a track.
+        const TRACK: f32 = 180.0;
+        const PILL: f32 = 56.0;
+        const PERIOD_MS: u64 = 1600;
+        let phase = (now_ms() % PERIOD_MS) as f32 / PERIOD_MS as f32; // 0..1
+        let swing = 0.5 - 0.5 * (phase * std::f32::consts::TAU).cos(); // eased 0..1..0
+        let pill = container(space()).width(PILL).height(4).style(move |_| container::Style {
+            background: Some(c.accent.into()),
+            border: iced::Border { radius: 2.0.into(), ..Default::default() },
+            ..container::Style::default()
+        });
+        let bar = container(row![space().width(swing * (TRACK - PILL)), pill]).width(TRACK).height(4).style(
+            move |_| container::Style {
+                background: Some(Color { a: 0.10, ..c.fg }.into()),
+                border: iced::Border { radius: 2.0.into(), ..Default::default() },
+                ..container::Style::default()
+            },
+        );
+        let busy = !self.offline && self.sign_in_error.is_none();
+
+        let mut col = column![
+            svg(ICONS.app.clone()).width(96).height(96),
+            text("Undercurrent").size(28).font(Font { weight: iced::font::Weight::Bold, ..UI_FONT }),
+            text(what).size(14).color(c.fg_dim),
+        ]
+        .spacing(14)
+        .align_x(Alignment::Center);
+        if busy {
+            col = col.push(container(bar).padding([6, 0]));
+        }
+        let middle: Element<'_, Msg> = if self.preview_loading {
+            let hint = text("Preview (--loading): click to continue").size(12).color(c.fg_dim);
+            mouse_area(column![container(col).center(Length::Fill), container(hint).padding(12).center_x(Length::Fill)])
+                .on_press(Msg::EndLoadingPreview)
+                .into()
+        } else {
+            container(col).center(Length::Fill).into()
+        };
+        let mut page = column![middle].height(Length::Fill);
+        if let Some(bar) = self.notice_bar() {
+            page = page.push(bar);
+        }
+        let (bg, fg) = (c.bg, c.fg);
+        let glow = iced::gradient::Linear::new(std::f32::consts::PI)
+            .add_stop(0.0, theme::mix(bg, fg, 0.10))
+            .add_stop(0.12, theme::mix(bg, fg, 0.05))
+            .add_stop(0.35, bg);
+        container(page)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(iced::Background::Gradient(glow.into())),
+                text_color: Some(fg),
+                ..container::Style::default()
+            })
+            .into()
     }
 
     /// The right-click menu, drawn over everything. Clicking anywhere outside
@@ -2558,7 +2660,7 @@ impl App {
     fn sidebar(&self) -> Element<'_, Msg> {
         let c = self.colors;
         let collapsed = self.library_collapsed;
-        let bold = Font { weight: iced::font::Weight::Bold, ..Font::DEFAULT };
+        let bold = Font { weight: iced::font::Weight::Bold, ..UI_FONT };
 
         // Header: library icon (toggles), plus the title when expanded.
         // Fixed-size svg: icon() fills its parent, which would stretch the button.
@@ -2681,7 +2783,7 @@ impl App {
         let view = self.current();
         let bold = Font {
             weight: iced::font::Weight::Bold,
-            ..Font::DEFAULT
+            ..UI_FONT
         };
         let back = button(icon(&ICONS.back, 18.0, if self.history.len() > 1 { c.fg } else { c.fg_dim }))
             .width(34)
@@ -2923,7 +3025,7 @@ impl App {
                 text("♥")
                     .size(size * 0.38)
                     .color(c.on_accent)
-                    .font(Font { weight: iced::font::Weight::Bold, ..Font::DEFAULT })
+                    .font(Font { weight: iced::font::Weight::Bold, ..UI_FONT })
                     .into(),
             ),
             HomeEntry::Item(_) => None,
@@ -2991,7 +3093,7 @@ impl App {
             container(
                 text(Self::entry_name(e).to_string())
                     .size(14)
-                    .font(Font { weight: iced::font::Weight::Bold, ..Font::DEFAULT })
+                    .font(Font { weight: iced::font::Weight::Bold, ..UI_FONT })
                     .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
             )
             .width(Length::Fill)
@@ -3204,7 +3306,7 @@ impl App {
         let body = column![
             art,
             space().height(10),
-            text(name.to_string()).size(28).font(Font { weight: iced::font::Weight::Bold, ..Font::DEFAULT }),
+            text(name.to_string()).size(28).font(Font { weight: iced::font::Weight::Bold, ..UI_FONT }),
             row![text(kind).size(13).color(c.fg_dim).width(Length::Fill), play].align_y(Alignment::Center),
         ]
         .spacing(4);
@@ -3346,7 +3448,7 @@ impl App {
         }
         let c = self.colors;
         let now = &self.now;
-        let bold = Font { weight: iced::font::Weight::Bold, ..Font::DEFAULT };
+        let bold = Font { weight: iced::font::Weight::Bold, ..UI_FONT };
         let cover: Element<'_, Msg> = match now.cover_large.as_ref().and_then(|u| self.images.get(u)) {
             // Fixed square size: Fill inside a scrollable lets it grow to 640 px.
             Some(h) => image(h.clone())
@@ -3762,7 +3864,7 @@ fn artist_links<'a>(refs: &[Ref], c: &theme::Colors, size: f32) -> Element<'a, M
 fn section<'a>(title: &'a str, c: &theme::Colors) -> Element<'a, Msg> {
     container(text(title).size(18).color(c.fg).font(Font {
         weight: iced::font::Weight::Bold,
-        ..Font::DEFAULT
+        ..UI_FONT
     }))
     .padding([8, 0])
     .into()
@@ -4275,6 +4377,8 @@ struct Icons {
     plus: svg::Handle,
     check_circle: svg::Handle,
     circle: svg::Handle,
+    /// The app icon, in its own colours (not tinted).
+    app: svg::Handle,
 }
 
 static ICONS: LazyLock<Icons> = LazyLock::new(|| {
@@ -4300,6 +4404,7 @@ static ICONS: LazyLock<Icons> = LazyLock::new(|| {
         plus: h(include_bytes!("../assets/icons/plus.svg")),
         check_circle: h(include_bytes!("../assets/icons/check-circle.svg")),
         circle: h(include_bytes!("../assets/icons/circle.svg")),
+        app: h(include_bytes!("../assets/undercurrent.svg")),
     }
 });
 

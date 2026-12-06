@@ -42,7 +42,7 @@ pub struct Info<'a> {
 }
 
 fn bold() -> Font {
-    Font { weight: iced::font::Weight::Bold, ..Font::DEFAULT }
+    Font { weight: iced::font::Weight::Bold, ..crate::UI_FONT }
 }
 
 /// A titled group of rows on a lifted card.
