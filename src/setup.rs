@@ -679,11 +679,37 @@ fn soloist<'a>(s: &'a Setup, c: Colors, running: bool) -> Element<'a, Msg> {
     // 4. Linked to your account
     list = list.push(line(running && ch.linked, "Linked to your Spotify account", None));
     if running && !ch.linked {
-        list = list.push(para(
-            "Open Spotify on your phone or computer (same Wi-Fi), tap the devices button and \
-             pick \"Undercurrent\" once. This ticks by itself when it's done.",
-            c,
-        ));
+        list = list.push(
+            text(format!(
+                "Open Spotify on your phone or computer (same network), tap the devices button and \
+                 pick \"{}\" once. This ticks by itself when it's done.",
+                device_name()
+            ))
+            .size(14)
+            .color(c.fg_dim)
+            .width(Length::Fill)
+            .center(),
+        );
+        // Discovery is the fiddly part: Soloist announces itself on the network it
+        // started on, and some networks (dorms, offices) block it altogether.
+        list = list.push(
+            row![
+                text(
+                    "Not showing up? Restart Soloist after changing networks. On Wi-Fi that hides \
+                     devices from each other, use Spotify on this computer or a phone hotspot.",
+                )
+                .size(12)
+                .color(c.fg_dim)
+                .width(Length::Fill),
+                secondary(
+                    "Restart Soloist",
+                    (ch.binary.is_some() && !busy).then_some(Msg::StartSoloist),
+                    c
+                ),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        );
     }
 
     column![
