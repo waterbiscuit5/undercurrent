@@ -54,8 +54,12 @@ jobs:
       - name: Collect
         shell: bash
         run: |
+          # Fixed names (no version), so the README's .../releases/latest/download/<name>
+          # links always give the newest version.
           mkdir dist
-          cp target/release/*.AppImage target/release/*-setup.exe target/release/*.dmg dist/ 2>/dev/null || true
+          for f in target/release/*.AppImage; do [ -e "$f" ] && cp "$f" dist/Undercurrent-x86_64.AppImage; done
+          for f in target/release/*-setup.exe; do [ -e "$f" ] && cp "$f" dist/Undercurrent-Setup.exe; done
+          for f in target/release/*.dmg; do [ -e "$f" ] && cp "$f" dist/Undercurrent.dmg; done
           ls -la dist
 
       - uses: actions/upload-artifact@v4
