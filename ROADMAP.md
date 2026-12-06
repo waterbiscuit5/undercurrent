@@ -128,7 +128,7 @@ First release (user aims for 2026-12-05 evening): Linux, build from source. Chec
 - [x] In-app update check (src/update.rs, 2026-12-05): asks GitHub's releases/latest 5 s after start; top-bar
   "Update to X" button. AppImage downloads + swaps itself, then "Restart to update" (restart goes through
   systemd-run so a launcher's unit doesn't take the new copy down with it). Windows opens the new installer,
-  macOS the new .dmg; AUR/Flatpak/source builds just point to the release. Tested end to end with a fake
+  macOS the new .dmg (later: swap the .app in place and restart, like the AppImage; untested without a Mac); AUR/Flatpak/source builds just point to the release. Tested end to end with a fake
   release (UNDERCURRENT_UPDATE_URL env var points it elsewhere). No signature check: HTTPS from GitHub only
 - [x] Soloist expiry: read the build date (`soloist --version`), warn ~2 weeks before the 90 days, link/download the new build
 - [x] Settings page (src/settings.rs, gear in the top bar, 2026-12-05): theme (Match my desktop / Harbor, saved as
@@ -146,7 +146,7 @@ First release (user aims for 2026-12-05 evening): Linux, build from source. Chec
 - [x] Friendly errors (2026-12-05): notice bar for blocking problems (offline; sign-in failed [Sign in again]
   [Open setup]; Soloist not installed/not running [Start Soloist] [Open setup], after a 5 s grace; Soloist not
   linked), plain wording for one-off errors via friendly() (details to the log), messages fade after 6 s
-- [ ] Loading screen
+- [x] Loading screen (2026-12-06): icon, name, status and a sliding bar; only when nothing is cached (first run). Offline/sign-in problems show with their fix buttons. `--loading` keeps it up to look at. App font is now Figtree (OFL, assets/fonts)
 - Can't fix: every user needs their own Spotify developer app (dev mode = 5 users; extended quota is for
   businesses). Unsigned builds show SmartScreen (Windows) / right-click → Open (macOS) warnings; Apple
   developer account is $99/yr if that ever matters
