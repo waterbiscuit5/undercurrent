@@ -157,7 +157,7 @@ First release (user aims for 2026-12-05 evening): Linux, build from source. Chec
   - [ ] Setup's "start Soloist" uses systemd (Linux only); Windows/macOS need their own way to run it
   - [x] Media keys on Windows and macOS (2026-12-05): souvlaki (Windows SMTC with the window's HWND, macOS
     Now Playing) in mpris.rs's `os` module, same State/Command channels as MPRIS; Linux keeps mpris-server.
-    Windows: test on a Windows PC. macOS: untested (no Mac with Premium)
+    Windows: tested on a Windows PC 2026-12-05 (overlay, cover, buttons work). macOS: untested (no Mac with Premium)
   - [x] Built-in default theme = Harbor palette (navy #06131d, blue #42a8ff; 2026-12-05). Noctalia still wins
     when its css exists; UNDERCURRENT_THEME=harbor forces the built-in one. Was:
     colours come from noctalia.css, which only exists on this machine.
