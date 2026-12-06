@@ -26,6 +26,8 @@ toml = "1.2.3"
 # with iced's image widget, hence the rename).
 imgdecode = { package = "image", version = "0.25", default-features = false, features = ["jpeg", "png"] }
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+flate2 = "1.1.11"
+tar = "0.4.46"
 
 # Media keys and now-playing via D-Bus (Linux only).
 [target.'cfg(target_os = "linux")'.dependencies]

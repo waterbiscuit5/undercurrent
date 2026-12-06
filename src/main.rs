@@ -4100,6 +4100,10 @@ fn window_handle_task() -> Task<Msg> {
 /// Warn this many days before the Soloist build expires.
 const SOLOIST_WARN_DAYS: i64 = 14;
 
+/// Tests that change environment variables take turns (tests run in parallel).
+#[cfg(test)]
+pub static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Short status messages fade after this long.
 const STATUS_FADE_MS: u64 = 6000;
 

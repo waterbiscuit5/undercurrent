@@ -65,7 +65,11 @@ fn soloist_command(bin: &std::path::Path, name: &str) -> String {
 /// If Soloist starts at login under a different name (it was renamed, or set
 /// up by an older version), set it up again with the right one and restart it.
 pub async fn sync_device_name() {
-    if !autostart_installed() || autostart_command().is_some_and(|c| c.contains(&format!("\"{}\"", device_name()))) {
+    let name = device_name();
+    let current = autostart_command().is_some_and(|c| {
+        c.contains(&format!("\"{name}\"")) || c.contains(&format!("<string>{}</string>", xml_escape(&name)))
+    });
+    if !autostart_installed() || current {
         return;
     }
     if let Some(bin) = find_soloist() {
@@ -83,8 +87,74 @@ fn autostart_command() -> Option<String> {
         use winreg::{RegKey, enums::HKEY_CURRENT_USER};
         RegKey::predef(HKEY_CURRENT_USER).open_subkey(RUN_KEY).ok()?.get_value("Soloist").ok()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    return std::fs::read_to_string(launch_agent_path()?).ok();
+    #[cfg(not(any(windows, target_os = "macos")))]
     std::fs::read_to_string(unit_path()?).ok()?.lines().find_map(|l| l.strip_prefix("ExecStart=").map(str::to_string))
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// macOS: Soloist runs as a LaunchAgent, which macOS starts at login (and
+/// restarts if it crashes).
+#[cfg(target_os = "macos")]
+const LAUNCH_LABEL: &str = "io.github.waterbiscuit5.undercurrent.soloist";
+
+#[cfg(target_os = "macos")]
+fn launch_agent_path() -> Option<PathBuf> {
+    Some(dirs::home_dir()?.join("Library/LaunchAgents").join(format!("{LAUNCH_LABEL}.plist")))
+}
+
+/// macOS: write the LaunchAgent and (re)load it, which starts Soloist now.
+#[cfg(target_os = "macos")]
+async fn start_soloist_macos(bin: &std::path::Path) -> Result<String, String> {
+    let plist = launch_agent_path().ok_or("no home folder")?;
+    let mut args = vec![bin.display().to_string(), "--device-name".to_string(), device_name()];
+    args.extend(SOLOIST_ARGS.split_whitespace().map(str::to_string));
+    let args_xml: String = args.iter().map(|a| format!("    <string>{}</string>\n", xml_escape(a))).collect();
+    let log = dirs::home_dir().map(|h| h.join("Library/Logs/Soloist.log")).unwrap_or_default();
+    let contents = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n<dict>\n\
+         \x20 <key>Label</key>\n  <string>{LAUNCH_LABEL}</string>\n\
+         \x20 <key>ProgramArguments</key>\n  <array>\n{args_xml}  </array>\n\
+         \x20 <key>RunAtLoad</key>\n  <true/>\n\
+         \x20 <key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key>\n    <false/>\n  </dict>\n\
+         \x20 <key>ThrottleInterval</key>\n  <integer>30</integer>\n\
+         \x20 <key>StandardOutPath</key>\n  <string>{log}</string>\n\
+         \x20 <key>StandardErrorPath</key>\n  <string>{log}</string>\n\
+         </dict>\n</plist>\n",
+        log = xml_escape(&log.display().to_string()),
+    );
+    std::fs::create_dir_all(plist.parent().unwrap()).map_err(|e| e.to_string())?;
+    std::fs::write(&plist, contents).map_err(|e| e.to_string())?;
+
+    let uid = tokio::process::Command::new("id").arg("-u").output().await.map_err(|e| e.to_string())?;
+    let domain = format!("gui/{}", String::from_utf8_lossy(&uid.stdout).trim());
+    // Unload an older copy (fine if there isn't one), then load the new one.
+    let _ = tokio::process::Command::new("launchctl")
+        .args(["bootout", &format!("{domain}/{LAUNCH_LABEL}")])
+        .output()
+        .await;
+    let mut last_err = String::new();
+    for _ in 0..5 {
+        let out = tokio::process::Command::new("launchctl")
+            .args(["bootstrap", &domain])
+            .arg(&plist)
+            .output()
+            .await
+            .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            return Ok("Soloist is starting…".into());
+        }
+        // Unloading takes a moment; bootstrap fails until it's done.
+        last_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    Err(format!("launchctl couldn't start it: {last_err}"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,6 +242,12 @@ pub fn save_client_id(id: &str) -> Result<()> {
     save_config("client_id", Some(id.trim()))
 }
 
+/// Read one text setting from config.toml, even if the rest is incomplete.
+fn config_value(key: &str) -> Option<String> {
+    let table: toml::Table = std::fs::read_to_string(config_path().ok()?).ok()?.parse().ok()?;
+    table.get(key)?.as_str().map(str::to_string)
+}
+
 /// Set (or with `None`, remove) one setting in config.toml, keeping the rest.
 pub fn save_config(key: &str, value: Option<&str>) -> Result<()> {
     let path = config_path()?;
@@ -209,7 +285,9 @@ fn autostart_installed() -> bool {
             .and_then(|k| k.get_value::<String, _>("Soloist"))
             .is_ok()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    return launch_agent_path().is_some_and(|p| p.is_file());
+    #[cfg(not(any(windows, target_os = "macos")))]
     unit_path().is_some_and(|p| p.is_file())
 }
 
@@ -250,7 +328,7 @@ fn unit_path() -> Option<PathBuf> {
 /// Find the soloist program: on PATH, or where people tend to unpack it.
 pub fn find_soloist() -> Option<PathBuf> {
     // The copy Undercurrent unzipped last, if it's still there.
-    if let Some(p) = crate::spotify::load_config().ok().and_then(|c| c.soloist_path).map(PathBuf::from) {
+    if let Some(p) = config_value("soloist_path").map(PathBuf::from) {
         if p.is_file() {
             return Some(p);
         }
@@ -270,14 +348,14 @@ pub fn find_soloist() -> Option<PathBuf> {
             dirs.push(local.join("Programs\\Soloist"));
             dirs.push(local.join("Soloist"));
         }
-        if let Some(dl) = dirs::download_dir() {
-            dirs.push(dl.clone());
-            // An unzipped download: Downloads\soloist-…\soloist.exe
-            if let Ok(rd) = std::fs::read_dir(&dl) {
-                dirs.extend(rd.flatten().map(|e| e.path()).filter(|p| {
-                    p.is_dir() && p.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().contains("soloist"))
-                }));
-            }
+    }
+    // A download someone unpacked themselves (or Safari did): Downloads/soloist…/
+    if let Some(dl) = dirs::download_dir() {
+        dirs.push(dl.clone());
+        if let Ok(rd) = std::fs::read_dir(&dl) {
+            dirs.extend(rd.flatten().map(|e| e.path()).filter(|p| {
+                p.is_dir() && p.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().contains("soloist"))
+            }));
         }
     }
     // Where we unzip downloads, and one folder down (zips often hold a folder).
@@ -300,13 +378,14 @@ fn install_dir() -> Option<PathBuf> {
     }
 }
 
-/// The newest Soloist .zip in the Downloads folder, if there is one.
+/// The newest Soloist download (.zip on Windows; .tar.gz on Linux and macOS)
+/// in the Downloads folder, if there is one.
 pub fn soloist_download() -> Option<PathBuf> {
     let rd = std::fs::read_dir(dirs::download_dir()?).ok()?;
     rd.flatten()
         .filter(|e| {
             let n = e.file_name().to_string_lossy().to_lowercase();
-            n.contains("soloist") && n.ends_with(".zip")
+            n.contains("soloist") && [".zip", ".tar.gz", ".tgz", ".tar"].iter().any(|x| n.ends_with(x))
         })
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .max_by_key(|(t, _)| *t)
@@ -318,14 +397,30 @@ pub fn soloist_download() -> Option<PathBuf> {
 /// fresh folder), remember it as the one to use, and return its path.
 pub async fn unpack_soloist(zip_path: PathBuf) -> Result<PathBuf, String> {
     tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
-        let stem = zip_path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or("soloist".into());
+        let name = zip_path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let stem = ["", ".zip", ".tar.gz", ".tgz", ".tar"]
+            .iter()
+            .rev()
+            .find_map(|x| name.strip_suffix(x).filter(|_| !x.is_empty()))
+            .unwrap_or("soloist")
+            .to_string();
         let dest = install_dir().ok_or("no folder to unzip into")?.join(stem);
         let file = std::fs::File::open(&zip_path).map_err(|e| e.to_string())?;
-        let mut archive = zip::ZipArchive::new(file)
-            .map_err(|e| format!("{} isn't a zip file Undercurrent can open ({e})", zip_path.display()))?;
         let _ = std::fs::remove_dir_all(&dest); // a half-finished earlier attempt
         std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
-        archive.extract(&dest).map_err(|e| format!("couldn't unzip it: {e}"))?;
+        let lower = name.to_lowercase();
+        if lower.ends_with(".zip") {
+            zip::ZipArchive::new(file)
+                .map_err(|e| format!("{name} isn't a zip file Undercurrent can open ({e})"))?
+                .extract(&dest)
+                .map_err(|e| format!("couldn't unzip it: {e}"))?;
+        } else if lower.ends_with(".tar") {
+            tar::Archive::new(file).unpack(&dest).map_err(|e| format!("couldn't unpack it: {e}"))?;
+        } else {
+            tar::Archive::new(flate2::read::GzDecoder::new(file))
+                .unpack(&dest)
+                .map_err(|e| format!("couldn't unpack it: {e}"))?;
+        }
         let exe = if cfg!(windows) { "soloist.exe" } else { "soloist" };
         let bin = find_in(&dest, exe, 3).ok_or("the zip didn't contain the Soloist program")?;
         save_config("soloist_path", Some(&bin.to_string_lossy())).map_err(|e| e.to_string())?;
@@ -445,6 +540,8 @@ async fn systemctl(args: &[&str]) -> Result<(), String> {
 pub async fn start_soloist(bin: PathBuf) -> Result<String, String> {
     #[cfg(windows)]
     return start_soloist_windows(&bin);
+    #[cfg(target_os = "macos")]
+    return start_soloist_macos(&bin).await;
     #[allow(unreachable_code)]
     if !cfg!(target_os = "linux") {
         return Err(format!("Start it yourself for now: {}", soloist_command(&bin, &device_name())));
@@ -802,4 +899,49 @@ fn done<'a>(c: Colors) -> Element<'a, Msg> {
     .spacing(18)
     .align_x(Alignment::Center)
     .into()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// A Soloist .tar.gz in Downloads gets unpacked, found and remembered.
+    #[tokio::test]
+    async fn unpacks_tar_gz_download() {
+        let _env = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("undercurrent-unpack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (dl, data, cfg) = (root.join("Downloads"), root.join("data"), root.join("config"));
+        for d in [&dl, &data, &cfg] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        // The Downloads folder comes from user-dirs.dirs in the config folder.
+        std::fs::write(cfg.join("user-dirs.dirs"), format!("XDG_DOWNLOAD_DIR=\"{}\"\n", dl.display())).unwrap();
+        // SAFETY: the only test touching these variables.
+        unsafe {
+            std::env::set_var("XDG_DATA_HOME", &data);
+            std::env::set_var("XDG_CONFIG_HOME", &cfg);
+        }
+        // soloist_release_x86_64.tar.gz containing soloist_release/soloist
+        let tgz = dl.join("soloist_release_x86_64.tar.gz");
+        {
+            let gz = flate2::write::GzEncoder::new(std::fs::File::create(&tgz).unwrap(), Default::default());
+            let mut tar = tar::Builder::new(gz);
+            let body = b"#!/bin/sh\necho fake soloist\n";
+            let mut h = tar::Header::new_gnu();
+            h.set_size(body.len() as u64);
+            h.set_mode(0o755);
+            h.set_cksum();
+            tar.append_data(&mut h, "soloist_release/soloist", &body[..]).unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        assert_eq!(soloist_download(), Some(tgz.clone()));
+        let bin = unpack_soloist(tgz).await.unwrap();
+        assert!(bin.ends_with("undercurrent/soloist/soloist_release_x86_64/soloist_release/soloist"), "{bin:?}");
+        assert!(soloist_is_ours(&bin));
+        assert_eq!(find_soloist(), Some(bin.clone()), "remembered as soloist_path");
+        use std::os::unix::fs::PermissionsExt;
+        assert!(std::fs::metadata(&bin).unwrap().permissions().mode() & 0o111 != 0, "still executable");
+        std::fs::remove_dir_all(&root).ok();
+    }
 }
