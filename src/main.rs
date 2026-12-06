@@ -74,6 +74,8 @@ fn main() -> iced::Result {
         .window(iced::window::Settings {
             size: iced::Size::new(1100.0, 720.0),
             platform_specific: platform_window(),
+            // Closing is handled in CloseRequested: pause the music first.
+            exit_on_close_request: false,
             // The window/taskbar icon (Windows, X11; Wayland uses the .desktop file's).
             icon: iced::window::icon::from_file_data(include_bytes!("../packaging/icons/256x256.png"), None).ok(),
             ..Default::default()
@@ -192,6 +194,9 @@ enum Msg {
     /// A newer Soloist download was unzipped (or couldn't be).
     SoloistUpdated(Result<std::path::PathBuf, String>),
     OpenLink(&'static str),
+    /// The window's close button (or Alt+F4, Cmd+Q…): pause, then quit.
+    CloseRequested,
+    Quit,
     /// Open a link built at runtime (e.g. an album on open.spotify.com).
     OpenUrl(String),
     /// Notice bar buttons.
@@ -455,6 +460,8 @@ struct App {
     /// The library is on screen (from the disk cache or Spotify); until then
     /// the loading screen shows instead of an empty player.
     library_ready: bool,
+    /// What closing the window does to the music (Settings).
+    on_close: setup::OnClose,
     /// `--loading`: keep the loading screen up until clicked, to look at it.
     preview_loading: bool,
     /// Soloist said it isn't logged in to a Spotify account.
@@ -532,7 +539,7 @@ impl App {
         if let Ok(cfg) = &config {
             theme::set_force_harbor(cfg.theme.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("harbor")));
         }
-        log::info!("colours from {}", theme::current().1.unwrap_or("Harbor (built-in)"));
+        log::info!("colors from {}", theme::current().1.unwrap_or("Harbor (built-in)"));
         let mut app = Self {
             ws_url: soloist::DEFAULT_WS.to_string(),
             device_name: setup::device_name(),
@@ -565,6 +572,7 @@ impl App {
         self.device_name = setup::device_name();
         self.device_draft = self.device_name.clone();
         self.lastfm_key = cfg.lastfm_api_key.filter(|k| !k.trim().is_empty());
+        self.on_close = setup::OnClose::load();
         self.status = "Signing in…".into();
         let app = self;
         // Show the last known library straight away; it refreshes after sign-in.
@@ -600,13 +608,22 @@ impl App {
         );
         // Older setups named every computer's Soloist plain "Undercurrent".
         let rename = Task::perform(setup::sync_device_name(), |_| Msg::Tick);
-        Task::batch([sign_in, covers, prune, update_check, rename])
+        // Soloist set to run only alongside Undercurrent: start it now.
+        let soloist = match (app.on_close, setup::find_soloist()) {
+            (setup::OnClose::StopSoloist, Some(bin)) => Task::perform(
+                async move { setup::start_soloist_session(bin).await.map(|_| "Soloist is starting…".to_string()) },
+                Msg::SoloistStarted,
+            ),
+            _ => Task::none(),
+        };
+        Task::batch([sign_in, covers, prune, update_check, rename, soloist])
     }
 
     fn subscription(&self) -> Subscription<Msg> {
         let mut subs = vec![
             soloist::subscription(self.ws_url.clone()).map(Msg::Soloist),
             mpris::subscription(self.window_handle).map(Msg::Mpris),
+            iced::window::close_requests().map(|_| Msg::CloseRequested),
             iced::time::every(Duration::from_secs(3)).map(|_| Msg::CheckTheme),
             // Only keys not used by a widget (so typing in search doesn't pause).
             keyboard::listen().map(Msg::Key),
@@ -831,6 +848,13 @@ impl App {
                     return self.handle(Msg::OpenSetup);
                 };
                 self.starting_soloist = true;
+                if self.on_close == setup::OnClose::StopSoloist {
+                    // Just for this session; don't add it back to login items.
+                    return Task::perform(
+                        async move { setup::start_soloist_session(bin).await.map(|_| "Soloist is starting…".to_string()) },
+                        Msg::SoloistStarted,
+                    );
+                }
                 return Task::perform(setup::start_soloist(bin), Msg::SoloistStarted);
             }
             Msg::SoloistStarted(r) => {
@@ -902,6 +926,31 @@ impl App {
                     self.update_state = UpdateState::Available;
                 }
             }
+            Msg::CloseRequested => {
+                // Soloist is its own process and would keep playing with the
+                // window gone, so (by default) pause it. Commands go out on a
+                // background connection; give it a moment to send before quitting.
+                let stop = self.on_close == setup::OnClose::StopSoloist;
+                if self.on_close != setup::OnClose::KeepPlaying
+                    && self.now.playing
+                    && let Some(r) = &self.remote
+                {
+                    r.pause();
+                }
+                if self.remote.is_none() && !stop {
+                    return iced::exit();
+                }
+                return Task::perform(
+                    async move {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        if stop {
+                            setup::stop_soloist().await;
+                        }
+                    },
+                    |_| Msg::Quit,
+                );
+            }
+            Msg::Quit => return iced::exit(),
             Msg::UpdateRestart => {
                 update::restart(&update::install_kind());
                 return iced::exit();
@@ -1514,6 +1563,23 @@ impl App {
                 theme::set_force_harbor(on);
                 (self.colors, self.theme_source) = theme::current();
             }
+            M::SetOnClose(o) => {
+                let was = self.on_close;
+                self.on_close = o;
+                if let Err(e) = o.save() {
+                    self.status = format!("Couldn't save the setting: {e:#}");
+                }
+                // Switching to or from "Close Soloist too" changes whether
+                // Soloist starts at login.
+                let stop_now = o == setup::OnClose::StopSoloist;
+                if stop_now != (was == setup::OnClose::StopSoloist)
+                    && let Some(bin) = setup::find_soloist()
+                {
+                    return Task::perform(setup::set_soloist_autostart(bin, !stop_now), |r| {
+                        Msg::SoloistStarted(r.map(|_| String::new()))
+                    });
+                }
+            }
             M::RunSetup => {
                 let mut s = setup::Setup::new(self.client_id.clone());
                 s.step = setup::Step::SpotifyApp;
@@ -1876,7 +1942,7 @@ impl App {
     fn mix_title(&self, s: &Source) -> String {
         match s {
             Source::Mix(m) if m == "on-repeat" => "On repeat".into(),
-            Source::Mix(m) if m == "forgotten" => "Forgotten favourites".into(),
+            Source::Mix(m) if m == "forgotten" => "Forgotten favorites".into(),
             Source::Mix(m) if m == "more-like" => match &self.for_you {
                 Some(f) if !f.more_like.is_empty() => format!("More like {}", f.more_like),
                 _ => "More like this".into(),
@@ -2576,7 +2642,7 @@ impl App {
             buttons.push(("Sign in again", Some(Msg::RetrySignIn)));
             buttons.push(("Open setup", Some(Msg::OpenSetup)));
             if e.contains("INVALID_CLIENT") || e.contains("invalid_client") {
-                "Spotify didn't recognise the Client ID. Check it in setup.".into()
+                "Spotify didn't recognize the Client ID. Check it in setup.".into()
             } else {
                 "Couldn't sign in to Spotify.".into()
             }
@@ -2935,6 +3001,7 @@ impl App {
                         harbor: theme::force_harbor() || self.theme_source.is_none(),
                         desktop_source: self.theme_source,
                         soloist_running: self.remote.is_some(),
+                        on_close: self.on_close,
                         soloist_expires: self.soloist_expires,
                         soloist_linked: self.soloist_logged_in
                             || (!self.soloist_unlinked && setup::soloist_linked()),

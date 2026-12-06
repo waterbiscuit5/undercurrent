@@ -3,7 +3,7 @@
 # Undercurrent
 
 A lightweight, native desktop player for Spotify, written in Rust. Music for
-the background: it starts instantly, stays out of the way, and takes its colours
+the background: it starts instantly, stays out of the way, and takes its colors
 from your desktop.
 
 <!-- TODO: screenshot -->
@@ -76,17 +76,17 @@ with `--setup`.
 ## Features
 
 - Home page built from your own listening: recents, on repeat, your top
-  artists, latest releases from your artists, forgotten favourites
+  artists, latest releases from your artists, forgotten favorites
 - Liked Songs, your playlists and saved albums in a collapsible sidebar
 - Album and artist pages; search for songs, albums, artists and playlists
 - ♥ to like a song in one click; + to add it to playlists or take it out
-- Now-playing panel with a big cover and the queue, tinted by the cover's colour
+- Now-playing panel with a big cover and the queue, tinted by the cover's color
 - Right-click menu on songs: play, add to queue, add to or remove from playlists,
   go to album/artist, copy link
 - DJ
 - Media keys, headphone buttons and your system's now-playing controls
 - Keyboard: Space play/pause, Ctrl+F search, Alt+← or the mouse back button to go back
-- Follows your system's accent colour, or a built-in navy and blue theme
+- Follows your system's accent color, or a built-in navy and blue theme
 - Library cached on disk, so it opens instantly
 
 ## Good to know
@@ -98,7 +98,7 @@ with `--setup`.
   what it can and backs off when asked, but restarting it dozens of times in a
   row can still get some features blocked for a few hours.
 - On the [Noctalia](https://github.com/noctalia-dev/noctalia) desktop it follows
-  your wallpaper's colours.
+  your wallpaper's colors.
 
 ## Privacy
 
@@ -131,7 +131,7 @@ run Soloist yourself, Undercurrent expects its WebSocket on `127.0.0.1:24879`
 (`soloist --ws 127.0.0.1:24879`). Settings are saved in `config.toml` in your
 config folder (`~/.config/undercurrent/` on Linux).
 
-## Licence
+## License
 
 [MIT](LICENSE) © 2026 waterbiscuit5
 

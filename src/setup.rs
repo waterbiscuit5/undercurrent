@@ -566,6 +566,140 @@ pub async fn start_soloist(bin: PathBuf) -> Result<String, String> {
     Ok("Soloist is starting…".into())
 }
 
+/// What closing Undercurrent does to the music (config `on_close`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OnClose {
+    /// Pause; Soloist stays running in the background, ready for next time.
+    #[default]
+    Pause,
+    /// Leave the music playing (control it from Spotify on another device).
+    KeepPlaying,
+    /// Stop Soloist too; it then only runs while Undercurrent is open and
+    /// doesn't start at login.
+    StopSoloist,
+}
+
+impl OnClose {
+    pub fn load() -> Self {
+        match config_value("on_close").as_deref() {
+            Some("keep_playing") => Self::KeepPlaying,
+            Some("stop_soloist") => Self::StopSoloist,
+            _ => Self::Pause,
+        }
+    }
+    pub fn save(self) -> Result<()> {
+        save_config(
+            "on_close",
+            match self {
+                Self::Pause => None,
+                Self::KeepPlaying => Some("keep_playing"),
+                Self::StopSoloist => Some("stop_soloist"),
+            },
+        )
+    }
+}
+
+/// Start Soloist for this session only (no login item); leaves one that's
+/// already running alone. Used when Soloist runs only while Undercurrent is open.
+pub async fn start_soloist_session(bin: PathBuf) -> Result<(), String> {
+    #[cfg(not(any(windows, target_os = "macos")))]
+    if unit_path().is_some_and(|p| p.is_file()) {
+        return systemctl(&["start", "soloist.service"]).await;
+    }
+    if soloist_process_running().await {
+        return Ok(());
+    }
+    let mut cmd = std::process::Command::new(&bin);
+    cmd.arg("--device-name")
+        .arg(device_name())
+        .args(SOLOIST_ARGS.split_whitespace())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000 | 0x0000_0008); // CREATE_NO_WINDOW | DETACHED_PROCESS
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0); // its own group, so it isn't tied to a terminal
+    }
+    cmd.spawn().map(|_| ()).map_err(|e| format!("couldn't start {}: {e}", bin.display()))
+}
+
+/// Stop Soloist (when Undercurrent closes and it should only run alongside it).
+pub async fn stop_soloist() {
+    #[cfg(not(any(windows, target_os = "macos")))]
+    if unit_path().is_some_and(|p| p.is_file()) {
+        let _ = systemctl(&["stop", "soloist.service"]).await;
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let _ = tokio::process::Command::new("taskkill")
+            .args(["/IM", "soloist.exe", "/F"])
+            .creation_flags(0x0800_0000)
+            .output()
+            .await;
+    }
+    #[cfg(unix)]
+    let _ = tokio::process::Command::new("pkill").args(["-x", "soloist"]).output().await;
+}
+
+async fn soloist_process_running() -> bool {
+    #[cfg(windows)]
+    {
+        let out = tokio::process::Command::new("tasklist")
+            .args(["/FI", "IMAGENAME eq soloist.exe", "/NH"])
+            .creation_flags(0x0800_0000)
+            .output()
+            .await;
+        return out.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).to_lowercase().contains("soloist.exe"));
+    }
+    #[allow(unreachable_code)]
+    tokio::process::Command::new("pgrep").args(["-x", "soloist"]).output().await.is_ok_and(|o| o.status.success())
+}
+
+/// Soloist starting at login, or not. Off when it should only run while
+/// Undercurrent is open; back on restores the usual login item (and restarts it).
+pub async fn set_soloist_autostart(bin: PathBuf, on: bool) -> Result<(), String> {
+    if on {
+        return start_soloist(bin).await.map(|_| ());
+    }
+    #[cfg(windows)]
+    {
+        use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+        if let Ok(key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(RUN_KEY, winreg::enums::KEY_WRITE) {
+            let _ = key.delete_value("Soloist");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Unload the LaunchAgent (this stops Soloist) and remove it, so it
+        // doesn't come back at login; Undercurrent starts it itself from now on.
+        if let Ok(uid) = tokio::process::Command::new("id").arg("-u").output().await {
+            let domain = format!("gui/{}", String::from_utf8_lossy(&uid.stdout).trim());
+            let _ = tokio::process::Command::new("launchctl")
+                .args(["bootout", &format!("{domain}/{LAUNCH_LABEL}")])
+                .output()
+                .await;
+        }
+        if let Some(p) = launch_agent_path() {
+            let _ = std::fs::remove_file(p);
+        }
+        return start_soloist_session(bin).await;
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    if unit_path().is_some_and(|p| p.is_file()) {
+        // The unit stays, so `systemctl --user start` still works; it just isn't enabled at login.
+        let _ = systemctl(&["disable", "soloist.service"]).await;
+    }
+    #[allow(unreachable_code)]
+    Ok(())
+}
+
 pub fn open_url(url: &str) {
     let result = if cfg!(target_os = "macos") {
         std::process::Command::new("open").arg(url).spawn()
