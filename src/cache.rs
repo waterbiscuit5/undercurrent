@@ -10,6 +10,11 @@ use crate::spotify::{AlbumSummary, HomeEntry, Playlist, Track};
 /// Bump when the format changes incompatibly; older caches are then ignored.
 const VERSION: u32 = 1;
 
+/// Spotify's terms allow only temporary caching of its content. The cache is
+/// rewritten (fresh from Spotify) every time Undercurrent runs; one that hasn't
+/// been touched for this long is thrown away instead of being kept forever.
+pub const MAX_AGE_MS: u64 = 30 * 24 * 3600 * 1000;
+
 #[derive(Serialize, Deserialize, Default)]
 pub struct Library {
     #[serde(default)]
@@ -37,6 +42,16 @@ pub struct Library {
     pub latest: Vec<AlbumSummary>,
     #[serde(default)]
     pub latest_at: u64,
+    /// When this cache was last written (Unix ms); 0 in caches from before
+    /// this field existed (treated as fresh, and stamped on the next save).
+    #[serde(default)]
+    pub saved_at: u64,
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 fn path() -> Option<PathBuf> {
@@ -44,12 +59,24 @@ fn path() -> Option<PathBuf> {
 }
 
 pub fn load() -> Option<Library> {
-    let lib: Library = serde_json::from_str(&std::fs::read_to_string(path()?).ok()?).ok()?;
-    (lib.version == VERSION).then_some(lib)
+    let path = path()?;
+    let lib: Library = serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
+    if lib.version != VERSION {
+        return None;
+    }
+    if lib.saved_at != 0 && now_ms().saturating_sub(lib.saved_at) > MAX_AGE_MS {
+        // Too old: drop Spotify's content, keep only your own recent searches.
+        log::info!("library cache is over 30 days old; starting fresh");
+        let _ = std::fs::remove_file(&path);
+        return Some(Library { version: VERSION, searches: lib.searches, ..Library::default() })
+            .filter(|l| !l.searches.is_empty());
+    }
+    Some(lib)
 }
 
 pub fn save(lib: &mut Library) {
     lib.version = VERSION;
+    lib.saved_at = now_ms();
     let Some(path) = path() else { return };
     let result = (|| -> std::io::Result<()> {
         std::fs::create_dir_all(path.parent().unwrap())?;
