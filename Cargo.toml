@@ -45,9 +45,6 @@ icons = ["packaging/icons/*.png", "packaging/icons/undercurrent.ico"]
 before-packaging-command = "cargo build --release"
 out-dir = "target/release"
 
-[package.metadata.packager.nsis]
-template = "packaging/windows/installer.nsi"
-
 [[package.metadata.packager.binaries]]
 path = "undercurrent"
 main = true
