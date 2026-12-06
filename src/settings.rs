@@ -31,6 +31,7 @@ pub struct Info<'a> {
     pub desktop_source: Option<&'a str>,
     pub soloist_running: bool,
     pub soloist_linked: bool,
+    pub soloist_expires: Option<chrono::NaiveDate>,
     pub account: Option<&'a str>,
     pub cache_bytes: Option<u64>,
     /// Result of the last "Check for updates".
@@ -161,7 +162,13 @@ pub fn view<'a>(i: Info<'a>, c: Colors) -> Element<'a, Msg> {
         vec![
             line(
                 "Spotify Soloist".into(),
-                Some("The player that makes the sound".into()),
+                Some(match i.soloist_expires {
+                    Some(d) => format!(
+                        "The player that makes the sound. This build works until {} (Soloist builds last 90 days)",
+                        d.format("%-d %B %Y")
+                    ),
+                    None => "The player that makes the sound".into(),
+                }),
                 column![
                     status(i.soloist_running, "Running", "Not running", c),
                     status(i.soloist_linked, "Linked to your account", "Not linked", c),
