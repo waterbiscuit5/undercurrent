@@ -67,6 +67,8 @@ fn main() -> iced::Result {
         .window(iced::window::Settings {
             size: iced::Size::new(1100.0, 720.0),
             platform_specific: platform_window(),
+            // The window/taskbar icon (Windows, X11; Wayland uses the .desktop file's).
+            icon: iced::window::icon::from_file_data(include_bytes!("../packaging/icons/256x256.png"), None).ok(),
             ..Default::default()
         })
         .run()
