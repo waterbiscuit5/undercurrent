@@ -47,3 +47,7 @@ out-dir = "target/release"
 [[package.metadata.packager.binaries]]
 path = "undercurrent"
 main = true
+
+# Reading the Windows accent colour from the registry.
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"

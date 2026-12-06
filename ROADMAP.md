@@ -131,7 +131,13 @@ First release (user aims for 2026-12-05 evening): Linux, build from source. Chec
   macOS the new .dmg; AUR/Flatpak/source builds just point to the release. Tested end to end with a fake
   release (UNDERCURRENT_UPDATE_URL env var points it elsewhere). No signature check: HTTPS from GitHub only
 - [ ] Soloist expiry: read the build date (`soloist --version`), warn ~2 weeks before the 90 days, link/download the new build
-- [ ] Settings page: rerun setup, device name, cache size, About + version
+- [x] Settings page (src/settings.rs, gear in the top bar, 2026-12-05): theme (Match my desktop / Harbor, saved as
+  config theme = "harbor"), Soloist running/linked + run setup again, cover cache size + clear, signed-in
+  account + sign out, version + check for updates, GitHub/licence links, "unofficial" note
+- [x] "Match my desktop" colours (2026-12-05): Noctalia palette, else the system accent (XDG portal; KDE
+  kdeglobals / GNOME gsettings only when running that desktop; Windows registry DWM AccentColor; macOS
+  AppleAccentColor) turned into a dark palette, else Harbor. Re-checked every 3 s. Tested on Linux with unit
+  tests; Windows/macOS untested. Always dark (light mode not supported)
 - [ ] Friendly errors with fix buttons (e.g. "Soloist isn't running [Start it]") instead of raw status text
 - [ ] Loading screen
 - Can't fix: every user needs their own Spotify developer app (dev mode = 5 users; extended quota is for

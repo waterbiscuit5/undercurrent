@@ -446,7 +446,9 @@ struct App {
     volume_drag: Option<f64>,
     status: String,
     colors: theme::Colors,
-    theme_modified: Option<SystemTime>,
+    /// Where the desktop's colours come from ("Noctalia", "your KDE accent
+    /// colour", …), or None if it has none (then it's Harbor).
+    theme_source: Option<&'static str>,
 }
 
 impl App {
@@ -456,11 +458,12 @@ impl App {
         if let Ok(cfg) = &config {
             theme::set_force_harbor(cfg.theme.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("harbor")));
         }
+        log::info!("colours from {}", theme::current().1.unwrap_or("Harbor (built-in)"));
         let mut app = Self {
             ws_url: soloist::DEFAULT_WS.to_string(),
             device_name: "Undercurrent".to_string(),
-            colors: theme::load().unwrap_or_default(),
-            theme_modified: theme::modified(),
+            colors: theme::current().0,
+            theme_source: theme::current().1,
             history: vec![View::Home],
             ..Self::default()
         };
@@ -1089,13 +1092,12 @@ impl App {
                 }
             }
             Msg::CheckTheme => {
-                let modified = theme::modified();
-                if modified != self.theme_modified {
-                    self.theme_modified = modified;
-                    if let Some(c) = theme::load() {
-                        self.colors = c;
-                    }
+                // Wallpaper or accent colour changed?
+                let (colors, source) = theme::current();
+                if colors != self.colors {
+                    self.colors = colors;
                 }
+                self.theme_source = source;
             }
             Msg::TogglePlay => {
                 if let Some(r) = &self.remote {
@@ -1336,8 +1338,7 @@ impl App {
                     self.status = format!("Couldn't save the setting: {e:#}");
                 }
                 theme::set_force_harbor(on);
-                self.colors = theme::load().unwrap_or_default();
-                self.theme_modified = theme::modified();
+                (self.colors, self.theme_source) = theme::current();
             }
             M::RunSetup => {
                 let mut s = setup::Setup::new(self.client_id.clone());
@@ -2457,8 +2458,8 @@ impl App {
             View::Settings => page_scroll(
                 settings::view(
                     settings::Info {
-                        harbor: theme::force_harbor() || theme::modified().is_none(),
-                        desktop_colors: theme::modified().is_some(),
+                        harbor: theme::force_harbor() || self.theme_source.is_none(),
+                        desktop_source: self.theme_source,
                         soloist_running: self.remote.is_some(),
                         soloist_linked: !self.soloist_unlinked && setup::soloist_linked(),
                         account: self.user_name.as_deref().filter(|_| self.api.is_some()),
