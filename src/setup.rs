@@ -41,6 +41,8 @@ pub enum Msg {
     KeySaved(Result<(), String>),
     StartSoloist,
     SoloistStarted(Result<String, String>),
+    /// A Soloist download was unzipped (or couldn't be).
+    Unpacked(Result<PathBuf, String>),
     Recheck,
     SignIn,
     Finish,
@@ -56,6 +58,10 @@ pub struct Checks {
 }
 
 pub struct Setup {
+    /// Unzipping a Soloist download is in progress.
+    pub unpacking: bool,
+    /// A download that couldn't be unzipped (don't keep retrying it).
+    pub unpack_failed: Option<PathBuf>,
     pub step: Step,
     pub client_id: String,
     pub api_key: String,
@@ -75,6 +81,8 @@ impl Setup {
             checks: check(),
             busy: false,
             note: String::new(),
+            unpacking: false,
+            unpack_failed: None,
         }
     }
 }
@@ -193,7 +201,52 @@ fn find_soloist() -> Option<PathBuf> {
             }
         }
     }
+    // Where we unzip downloads, and one folder down (zips often hold a folder).
+    if let Some(dir) = install_dir() {
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            dirs.extend(rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()));
+        }
+        dirs.push(dir);
+    }
     dirs.into_iter().map(|d| d.join(exe)).find(|p| p.is_file())
+}
+
+/// Where Undercurrent unzips Soloist: %LOCALAPPDATA%\\Programs\\Soloist on
+/// Windows, ~/.local/share/undercurrent/soloist elsewhere.
+fn install_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        dirs::data_local_dir().map(|d| d.join("Programs").join("Soloist"))
+    } else {
+        dirs::data_dir().map(|d| d.join("undercurrent").join("soloist"))
+    }
+}
+
+/// The newest Soloist .zip in the Downloads folder, if there is one.
+pub fn soloist_download() -> Option<PathBuf> {
+    let rd = std::fs::read_dir(dirs::download_dir()?).ok()?;
+    rd.flatten()
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().to_lowercase();
+            n.contains("soloist") && n.ends_with(".zip")
+        })
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .max_by_key(|(t, _)| *t)
+        .map(|(_, p)| p)
+}
+
+/// Unzip a Soloist download into `install_dir()` and return the program's path.
+pub async fn unpack_soloist(zip_path: PathBuf) -> Result<PathBuf, String> {
+    tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+        let dest = install_dir().ok_or("no folder to unzip into")?;
+        let file = std::fs::File::open(&zip_path).map_err(|e| e.to_string())?;
+        let mut archive = zip::ZipArchive::new(file)
+            .map_err(|e| format!("{} isn't a zip file Undercurrent can open ({e})", zip_path.display()))?;
+        std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+        archive.extract(&dest).map_err(|e| format!("couldn't unzip it: {e}"))?;
+        find_soloist().ok_or_else(|| "the zip didn't contain the Soloist program".to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Has Soloist been linked to a Spotify account?
@@ -505,12 +558,12 @@ fn soloist<'a>(s: &'a Setup, c: Colors, running: bool) -> Element<'a, Msg> {
     ));
     if ch.binary.is_none() {
         list = list.push(para(
-            if cfg!(windows) {
-                "Download Soloist for Windows and unzip it into your Downloads folder \
-                 (or %LOCALAPPDATA%\\Programs\\Soloist), then it ticks by itself."
+            if cfg!(target_os = "linux") {
+                "Download Soloist for your system into your Downloads folder and Undercurrent \
+                 unzips it for you (Arch: or install spotify-soloist-bin from the AUR)."
             } else {
-                "Download Soloist for your system and put the soloist program in ~/.local/bin \
-                 (Arch: spotify-soloist-bin from the AUR), then it ticks by itself."
+                "Download Soloist for your system into your Downloads folder and Undercurrent \
+                 unzips it for you. Leave this window open."
             },
             c,
         ));
