@@ -109,6 +109,8 @@ enum MenuAction {
     CopyLink(String), // track uri
     /// Open the playlist picker for the menu's song.
     AddToPlaylist(Source, usize),
+    /// Take the song out of the playlist it's being shown in (playlist id).
+    RemoveFromPlaylist(String, Track),
 }
 
 /// The "Add to playlist" picker: the song, and where to show it.
@@ -160,9 +162,11 @@ enum Msg {
     /// The player bar's +: pick a playlist for the current song.
     OpenPickerNow,
     ClosePicker,
-    /// Picked a playlist (by id) in the picker.
-    AddToPlaylist(String),
-    AddedToPlaylist(String, Track, Result<(), String>),
+    /// Clicked a playlist (by id) in the picker: add the song, or take it out
+    /// if it's already there.
+    TogglePlaylist(String),
+    /// Spotify answered an add (true) or remove (false).
+    PlaylistEdited(String, Track, bool, Result<(), String>),
     UserId(Result<(String, String), String>),
     /// The first-run setup screen.
     Setup(setup::Msg),
@@ -1049,10 +1053,11 @@ impl App {
                     },
                     MenuAction::Go(view) => return self.navigate(view),
                     MenuAction::AddToPlaylist(source, index) => {
-                        if let Some(t) = self.tracks.get(&source).and_then(|l| l.get(index)) {
-                            self.picker = Some(Picker { track: t.clone(), at: cursor_position() });
+                        if let Some(t) = self.tracks.get(&source).and_then(|l| l.get(index)).cloned() {
+                            return self.open_picker(t);
                         }
                     }
+                    MenuAction::RemoveFromPlaylist(id, t) => return self.edit_playlist(id, t, false),
                     MenuAction::CopyLink(uri) => {
                         let id = uri.rsplit(':').next().unwrap_or_default();
                         self.status = "Link copied".into();
@@ -1081,45 +1086,41 @@ impl App {
                 self.status = friendly(if liked { "like it" } else { "unlike it" }, &e);
             }
             Msg::OpenPicker(source, index) => {
-                if let Some(t) = self.tracks.get(&source).and_then(|l| l.get(index)) {
-                    self.picker = Some(Picker { track: t.clone(), at: cursor_position() });
+                if let Some(t) = self.tracks.get(&source).and_then(|l| l.get(index)).cloned() {
+                    return self.open_picker(t);
                 }
             }
             Msg::OpenPickerNow => {
                 if let Some(t) = self.now_track() {
-                    self.picker = Some(Picker { track: t, at: cursor_position() });
+                    return self.open_picker(t);
                 }
             }
             Msg::ClosePicker => self.picker = None,
-            Msg::AddToPlaylist(id) => {
-                let Some(p) = self.picker.take() else { return Task::none() };
-                let name = self.known_playlists.get(&id).map_or("the playlist".into(), |p| p.name.clone());
-                if self.in_playlist(&id, &p.track.uri) {
-                    self.status = format!("Already in {name}");
-                    return Task::none();
+            Msg::TogglePlaylist(id) => {
+                // The picker stays open, like Spotify's, so several can be ticked.
+                let Some(t) = self.picker.as_ref().map(|p| p.track.clone()) else { return Task::none() };
+                let source = Source::Playlist(id.clone());
+                if !self.tracks.contains_key(&source) && self.pending.contains(&View::Tracks(source)) {
+                    return Task::none(); // still finding out whether it's in there
                 }
-                let Some(api) = self.api.clone() else { return Task::none() };
-                self.status = format!("Adding to {name}…");
-                let uri = p.track.uri.clone();
-                return Task::perform(
-                    {
-                        let id = id.clone();
-                        async move { api.add_to_playlist(&id, &uri).await.map_err(|e| format!("{e:#}")) }
-                    },
-                    move |r| Msg::AddedToPlaylist(id.clone(), p.track.clone(), r),
-                );
+                let add = !self.in_playlist(&id, &t.uri);
+                return self.edit_playlist(id, t, add);
             }
-            Msg::AddedToPlaylist(id, t, result) => {
+            Msg::PlaylistEdited(id, t, added, result) => {
                 let name = self.known_playlists.get(&id).map_or("the playlist".into(), |p| p.name.clone());
                 match result {
                     Ok(()) => {
-                        self.status = format!("Added to {name}");
-                        if let Some(list) = self.tracks.get_mut(&Source::Playlist(id)) {
-                            list.push(t);
-                            self.save_cache();
-                        }
+                        self.status = if added { format!("Added to {name}") } else { format!("Removed from {name}") };
+                        log::info!("{} {} {id}", if added { "added" } else { "removed" }, t.uri);
                     }
-                    Err(e) => self.status = friendly(&format!("add it to {name}"), &e),
+                    Err(e) => {
+                        let what = if added { format!("add it to {name}") } else { format!("remove it from {name}") };
+                        self.status = friendly(&what, &e);
+                        // Undo what the list already shows by reloading it from Spotify.
+                        let source = Source::Playlist(id);
+                        self.fresh.remove(&source);
+                        return self.ensure_loaded(&View::Tracks(source));
+                    }
                 }
             }
             Msg::UserId(Ok((id, name))) => {
@@ -1703,6 +1704,43 @@ impl App {
         })
     }
 
+    /// Open the playlist picker for a song, and load any of your playlists we
+    /// haven't seen yet so their ticks are right (once; the disk cache keeps them).
+    fn open_picker(&mut self, t: Track) -> Task<Msg> {
+        self.picker = Some(Picker { track: t, at: cursor_position() });
+        let missing: Vec<View> = self
+            .editable_playlists()
+            .map(|p| View::Tracks(Source::Playlist(p.id.clone())))
+            .filter(|v| matches!(v, View::Tracks(s) if !self.tracks.contains_key(s)))
+            .collect();
+        Task::batch(missing.iter().map(|v| self.ensure_loaded(v)).collect::<Vec<_>>())
+    }
+
+    /// Add a song to a playlist or take it out. The list changes at once;
+    /// if Spotify refuses, the playlist is reloaded.
+    fn edit_playlist(&mut self, id: String, t: Track, add: bool) -> Task<Msg> {
+        let Some(api) = self.api.clone() else { return Task::none() };
+        if let Some(list) = self.tracks.get_mut(&Source::Playlist(id.clone())) {
+            if add {
+                list.push(t.clone());
+            } else {
+                list.retain(|x| x.uri != t.uri);
+            }
+            self.save_cache();
+        }
+        let uri = t.uri.clone();
+        Task::perform(
+            {
+                let id = id.clone();
+                async move {
+                    if add { api.add_to_playlist(&id, &uri).await } else { api.remove_from_playlist(&id, &uri).await }
+                        .map_err(|e| format!("{e:#}"))
+                }
+            },
+            move |r| Msg::PlaylistEdited(id.clone(), t.clone(), add, r),
+        )
+    }
+
     /// Is this song in the playlist, as far as we've loaded it?
     fn in_playlist(&self, id: &str, uri: &str) -> bool {
         self.tracks
@@ -2186,10 +2224,20 @@ impl App {
             items = items.push(item(label, MenuAction::Go(View::Artist(a.id.clone()))));
         }
         items = items.push(item("Add to playlist…".into(), MenuAction::AddToPlaylist(m.source.clone(), m.index)));
+        let removable = match &m.source {
+            Source::Playlist(id) => self.editable_playlists().any(|p| p.id == *id).then(|| id.clone()),
+            _ => None,
+        };
+        if let Some(id) = &removable {
+            items = items.push(item(
+                "Remove from this playlist".into(),
+                MenuAction::RemoveFromPlaylist(id.clone(), t.clone()),
+            ));
+        }
         items = items.push(item("Copy song link".into(), MenuAction::CopyLink(t.uri.clone())));
 
         const W: f32 = 230.0;
-        let rows = 4 + t.album.is_some() as usize + t.artist_refs.len();
+        let rows = 4 + t.album.is_some() as usize + t.artist_refs.len() + removable.is_some() as usize;
         let h = rows as f32 * 32.0 + 12.0;
         // Keep the menu on screen: flip left/up near the right/bottom edges.
         let (win_w, win_h) = window_size();
@@ -2231,19 +2279,29 @@ impl App {
                     ..container::Style::default()
                 }).into(),
             };
+            // Ticked = the song is in it; click to add or take it out. A playlist
+            // we're still loading shows a faint circle and can't be clicked yet.
+            let known = self.tracks.contains_key(&Source::Playlist(pl.id.clone()));
             let has = self.in_playlist(&pl.id, &p.track.uri);
-            let mut line = row![cover, text(&pl.name).size(14).width(Length::Fill).wrapping(text::Wrapping::None)]
-                .spacing(10)
-                .align_y(Alignment::Center);
-            if has {
-                line = line.push(text("Added").size(12).color(c.accent));
-            }
+            let tick: Element<'_, Msg> = match (known, has) {
+                (_, true) => icon(&ICONS.check_circle, 18.0, c.accent),
+                (true, false) => icon(&ICONS.circle, 18.0, c.fg_dim),
+                (false, false) => icon(&ICONS.circle, 18.0, Color { a: 0.3, ..c.fg_dim }),
+            };
+            let line = row![
+                cover,
+                text(&pl.name).size(14).width(Length::Fill).wrapping(text::Wrapping::None),
+                container(tick).width(24).height(24),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center);
             list = list.push(
                 button(line)
                     .width(Length::Fill)
                     .padding([5, 8])
                     .style(hover_row(c, false))
-                    .on_press(Msg::AddToPlaylist(pl.id.clone())),
+                    .on_press_maybe((known || !self.pending.contains(&View::Tracks(Source::Playlist(pl.id.clone()))))
+                        .then(|| Msg::TogglePlaylist(pl.id.clone()))),
             );
         }
         if n == 0 {
@@ -2254,7 +2312,7 @@ impl App {
         let list_h = (n.max(1) as f32 * 43.0).min(360.0);
         let h = list_h + 60.0;
         let header = column![
-            text("Add to playlist").size(13).color(c.fg_dim),
+            text("Save to playlist").size(13).color(c.fg_dim),
             text(&p.track.name).size(14).wrapping(text::Wrapping::None),
         ]
         .spacing(2)
@@ -4215,6 +4273,8 @@ struct Icons {
     heart_filled: svg::Handle,
     settings: svg::Handle,
     plus: svg::Handle,
+    check_circle: svg::Handle,
+    circle: svg::Handle,
 }
 
 static ICONS: LazyLock<Icons> = LazyLock::new(|| {
@@ -4238,6 +4298,8 @@ static ICONS: LazyLock<Icons> = LazyLock::new(|| {
         settings: h(include_bytes!("../assets/icons/settings.svg")),
         heart_filled: h(include_bytes!("../assets/icons/heart-filled.svg")),
         plus: h(include_bytes!("../assets/icons/plus.svg")),
+        check_circle: h(include_bytes!("../assets/icons/check-circle.svg")),
+        circle: h(include_bytes!("../assets/icons/circle.svg")),
     }
 });
 
