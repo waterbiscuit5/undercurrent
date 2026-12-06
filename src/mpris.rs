@@ -1,8 +1,10 @@
-//! MPRIS: Linux's shared "media player" interface on D-Bus.
+//! The system's media controls: media keys, headphone buttons, and the
+//! "now playing" panels (Linux top bars and widgets; Windows' media overlay and
+//! lock screen; macOS's Control Centre). Soloist doesn't register itself, so
+//! Undercurrent does it on its behalf.
 //!
-//! Registering here is what lets keyboard media keys, headphone buttons, the
-//! top bar and the desktop widget see and control Undercurrent. (Soloist doesn't
-//! register itself, so Undercurrent does it on its behalf.)
+//! Linux uses MPRIS on D-Bus (mpris-server). Windows and macOS use souvlaki,
+//! which wraps their media APIs; Windows needs the app window's handle (HWND).
 //!
 //! The mpris-server player is single-threaded, while iced runs its work across
 //! threads, so the player lives on its own thread and we talk to it through
@@ -74,7 +76,6 @@ pub enum Event {
 
 /// Sends updates to the MPRIS player thread.
 #[derive(Debug, Clone)]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub struct Handle(mpsc::UnboundedSender<Update>);
 
 impl Handle {
@@ -83,15 +84,18 @@ impl Handle {
     }
 }
 
-/// MPRIS is Linux-only (D-Bus). Windows and macOS get their own media-key
-/// integration later; until then there's nothing to subscribe to.
+/// Windows and macOS. `hwnd` is the app window's handle, which Windows needs
+/// (so there's nothing to do there until it's known); macOS ignores it.
 #[cfg(not(target_os = "linux"))]
-pub fn subscription() -> Subscription<Event> {
-    Subscription::none()
+pub fn subscription(hwnd: Option<isize>) -> Subscription<Event> {
+    if cfg!(windows) && hwnd.is_none() {
+        return Subscription::none();
+    }
+    Subscription::run_with(hwnd, |h| os::stream(*h))
 }
 
 #[cfg(target_os = "linux")]
-pub fn subscription() -> Subscription<Event> {
+pub fn subscription(_hwnd: Option<isize>) -> Subscription<Event> {
     Subscription::run(|| {
         iced::stream::channel(32, async |mut out: iced::futures::channel::mpsc::Sender<Event>| {
             let (update_tx, update_rx) = mpsc::unbounded_channel();
@@ -282,4 +286,136 @@ fn track_id(uri: &str) -> TrackId {
         return TrackId::NO_TRACK;
     }
     TrackId::try_from(format!("/org/undercurrent/track/{id}")).unwrap_or(TrackId::NO_TRACK)
+}
+
+/// Windows/macOS media controls through souvlaki. Its controls object isn't
+/// thread-safe, so like MPRIS it lives on its own thread, fed through channels.
+#[cfg(not(target_os = "linux"))]
+mod os {
+    use std::time::Duration;
+
+    use iced::futures::{SinkExt, Stream};
+    use souvlaki::{
+        MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig, SeekDirection,
+    };
+    use tokio::sync::mpsc;
+
+    use super::{Command, Event, Handle, State, Update};
+
+    pub fn stream(hwnd: Option<isize>) -> impl Stream<Item = Event> {
+        iced::stream::channel(32, async move |mut out: iced::futures::channel::mpsc::Sender<Event>| {
+            let (update_tx, update_rx) = mpsc::unbounded_channel();
+            let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+            let (err_tx, mut err_rx) = mpsc::unbounded_channel::<String>();
+            std::thread::Builder::new()
+                .name("media-controls".into())
+                .spawn(move || {
+                    if let Err(e) = serve(hwnd, update_rx, cmd_tx) {
+                        let _ = err_tx.send(e);
+                    }
+                })
+                .expect("spawn media controls thread");
+
+            let _ = out.send(Event::Ready(Handle(update_tx))).await;
+            loop {
+                tokio::select! {
+                    Some(cmd) = cmd_rx.recv() => { let _ = out.send(Event::Command(cmd)).await; }
+                    Some(err) = err_rx.recv() => {
+                        let _ = out.send(Event::Failed(err)).await;
+                        break;
+                    }
+                    else => break,
+                }
+            }
+            std::future::pending::<()>().await;
+        })
+    }
+
+    fn serve(
+        hwnd: Option<isize>,
+        mut updates: mpsc::UnboundedReceiver<Update>,
+        cmds: mpsc::UnboundedSender<Command>,
+    ) -> Result<(), String> {
+        let config = PlatformConfig {
+            display_name: "Undercurrent",
+            dbus_name: "undercurrent",
+            hwnd: hwnd.map(|h| h as *mut std::ffi::c_void),
+        };
+        let mut controls = MediaControls::new(config).map_err(|e| format!("{e:?}"))?;
+        controls
+            .attach(move |ev| {
+                let cmd = match ev {
+                    MediaControlEvent::Play => Command::Play,
+                    MediaControlEvent::Pause | MediaControlEvent::Stop => Command::Pause,
+                    MediaControlEvent::Toggle => Command::PlayPause,
+                    MediaControlEvent::Next => Command::Next,
+                    MediaControlEvent::Previous => Command::Previous,
+                    MediaControlEvent::Seek(dir) => Command::SeekBy(signed(dir, 10_000)),
+                    MediaControlEvent::SeekBy(dir, d) => Command::SeekBy(signed(dir, d.as_millis() as i64)),
+                    MediaControlEvent::SetPosition(MediaPosition(p)) => Command::SetPosition(p.as_millis() as u64),
+                    MediaControlEvent::SetVolume(v) => Command::SetVolume((v.clamp(0.0, 1.0) * 100.0).round() as u8),
+                    MediaControlEvent::SetShuffle(on) => Command::SetShuffle(on),
+                    MediaControlEvent::Raise => Command::Raise,
+                    _ => return,
+                };
+                let _ = cmds.send(cmd);
+            })
+            .map_err(|e| format!("{e:?}"))?;
+
+        let mut last = State::default();
+        let mut position = 0u64;
+        // blocking_recv: this is a plain thread, not part of a tokio runtime.
+        while let Some(update) = updates.blocking_recv() {
+            match update {
+                // Frequent while playing; the OS moves its progress bar along
+                // by itself, so only remember it for the next status change.
+                Update::Position(ms) => position = ms,
+                Update::Seeked(ms) => {
+                    position = ms;
+                    let _ = controls.set_playback(playback(&last, position));
+                }
+                Update::State(s) => {
+                    let track_changed = s.uri != last.uri
+                        || s.title != last.title
+                        || s.artists != last.artists
+                        || s.album != last.album
+                        || s.art_url != last.art_url
+                        || s.duration_ms != last.duration_ms;
+                    if track_changed {
+                        let artist = s.artists.join(", ");
+                        let _ = controls.set_metadata(MediaMetadata {
+                            title: Some(&s.title),
+                            album: Some(&s.album),
+                            artist: Some(&artist),
+                            cover_url: s.art_url.as_deref(),
+                            duration: Some(Duration::from_millis(s.duration_ms)),
+                        });
+                    }
+                    if track_changed || s.playing != last.playing {
+                        let _ = controls.set_playback(playback(&s, position));
+                    }
+                    last = s;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn signed(dir: SeekDirection, ms: i64) -> i64 {
+        match dir {
+            SeekDirection::Forward => ms,
+            SeekDirection::Backward => -ms,
+        }
+    }
+
+    fn playback(s: &State, position: u64) -> MediaPlayback {
+        let progress = Some(MediaPosition(Duration::from_millis(position)));
+        if s.uri.is_empty() {
+            MediaPlayback::Stopped
+        } else if s.playing {
+            MediaPlayback::Playing { progress }
+        } else {
+            MediaPlayback::Paused { progress }
+        }
+    }
 }

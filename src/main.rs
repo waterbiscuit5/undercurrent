@@ -188,6 +188,9 @@ enum Msg {
     PlayUri(String),
     Soloist(soloist::Event),
     Mpris(mpris::Event),
+    /// The window's native handle, once the window exists (Windows only).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    WindowHandle(Option<isize>),
     CoverLoaded(String, Result<image::Handle, String>),
     /// Show/hide the now-playing panel on the right.
     TogglePanel,
@@ -389,6 +392,8 @@ struct App {
     device_name: String,
     remote: Option<Remote>,
     mpris: Option<mpris::Handle>,
+    /// The window's native handle (Windows HWND), for the OS media controls.
+    window_handle: Option<isize>,
     /// What we last told MPRIS, so we only send real changes.
     mpris_sent: mpris::State,
     playlists: Vec<Playlist>,
@@ -485,6 +490,11 @@ struct App {
 
 impl App {
     fn boot() -> (Self, Task<Msg>) {
+        let (app, task) = Self::boot_inner();
+        (app, Task::batch([task, window_handle_task()]))
+    }
+
+    fn boot_inner() -> (Self, Task<Msg>) {
         let force_setup = std::env::args().any(|a| a == "--setup");
         let config = spotify::load_config();
         if let Ok(cfg) = &config {
@@ -562,7 +572,7 @@ impl App {
     fn subscription(&self) -> Subscription<Msg> {
         let mut subs = vec![
             soloist::subscription(self.ws_url.clone()).map(Msg::Soloist),
-            mpris::subscription().map(Msg::Mpris),
+            mpris::subscription(self.window_handle).map(Msg::Mpris),
             iced::time::every(Duration::from_secs(3)).map(|_| Msg::CheckTheme),
             // Only keys not used by a widget (so typing in search doesn't pause).
             keyboard::listen().map(Msg::Key),
@@ -824,6 +834,7 @@ impl App {
                 self.status = format!("Update failed: {e}");
             }
             Msg::Settings(m) => return self.on_settings(m),
+            Msg::WindowHandle(h) => self.window_handle = h,
             Msg::ManualUpdateChecked(r) => {
                 self.update_note = match &r {
                     Ok(Some(rel)) => format!("Version {} is out: use the button at the top", rel.version),
@@ -3996,6 +4007,25 @@ fn sign_in_task(client_id: String, delay: Duration) -> Task<Msg> {
         },
         |r| Msg::SignedIn(r.map_err(|e| format!("{e:#}"))),
     )
+}
+
+/// Windows: ask for the window's HWND (the media overlay needs it). Elsewhere
+/// there's nothing to fetch.
+fn window_handle_task() -> Task<Msg> {
+    #[cfg(windows)]
+    {
+        use iced::window::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        return iced::window::latest()
+            .and_then(|id| {
+                iced::window::run(id, |w| match w.window_handle().map(|h| h.as_raw()) {
+                    Ok(RawWindowHandle::Win32(h)) => Some(h.hwnd.get()),
+                    _ => None,
+                })
+            })
+            .map(Msg::WindowHandle);
+    }
+    #[allow(unreachable_code)]
+    Task::none()
 }
 
 /// Short status messages fade after this long.
