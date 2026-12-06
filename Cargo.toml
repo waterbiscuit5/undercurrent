@@ -11,7 +11,7 @@ anyhow = "1.0.105"
 dirs = "7.0.0"
 env_logger = "0.11.12"
 futures-util = "0.3.34"
-iced = { version = "0.14", features = ["tokio", "image", "svg"] }
+iced = { version = "0.14", features = ["tokio", "image", "svg", "lazy"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 librespot-oauth = { version = "0.8", default-features = false, features = ["rustls-tls-native-roots"] }
 log = "0.4.35"

@@ -2709,16 +2709,26 @@ impl App {
 
     fn home_body(&self) -> Element<'_, Msg> {
         let c = &self.colors;
-        // 4×2 shortcut grid.
+        // Shortcut grid: 4 across when there's room, fewer when the window is
+        // narrow (or Windows' display scaling makes it so), so names fit.
         let grid = self.home_grid();
-        let mut rows = column![].spacing(8);
-        for chunk in grid.chunks(4) {
-            let mut r = row![].spacing(8);
-            for e in chunk {
-                r = r.push(self.home_tile(e));
+        let rows = iced::widget::responsive(move |size| {
+            let cols = (((size.width + 8.0) / (TILE_MIN_W + 8.0)) as usize).clamp(1, 4);
+            let mut rows = column![].spacing(8);
+            for chunk in grid.chunks(cols) {
+                let mut r = row![].spacing(8);
+                for e in chunk {
+                    r = r.push(self.home_tile(e));
+                }
+                // Keep a short last row's tiles the same width as the rest.
+                for _ in chunk.len()..cols {
+                    r = r.push(space().width(Length::FillPortion(1)));
+                }
+                rows = rows.push(r);
             }
-            rows = rows.push(r);
-        }
+            rows.into()
+        })
+        .height(Length::Shrink);
         let mut col = column![rows].spacing(10);
 
         // Recents: big covers in a sideways-scrolling row.
@@ -2838,10 +2848,17 @@ impl App {
             .on_press(Msg::PlayEntry(e.clone()));
         let inner = row![
             self.entry_art(e, TILE),
-            text(Self::entry_name(e).to_string())
-                .size(14)
-                .font(Font { weight: iced::font::Weight::Bold, ..Font::DEFAULT })
-                .width(Length::Fill),
+            // Wraps (breaking long words if it must) and is clipped to its
+            // space, so it never runs under the play button.
+            container(
+                text(Self::entry_name(e).to_string())
+                    .size(14)
+                    .font(Font { weight: iced::font::Weight::Bold, ..Font::DEFAULT })
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+            )
+            .width(Length::Fill)
+            .max_height(TILE)
+            .clip(true),
             play,
             space().width(4),
         ]
@@ -3940,6 +3957,8 @@ const SEARCH_W: f32 = 440.0;
 /// Space around page content.
 const PAGE_PAD: f32 = 20.0;
 const TILE: f32 = 56.0;
+/// Narrowest a home shortcut tile gets before the grid drops a column.
+const TILE_MIN_W: f32 = 210.0;
 const CARD: f32 = 150.0;
 
 fn playlist_item(p: &Playlist) -> HomeItem {
