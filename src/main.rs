@@ -511,6 +511,8 @@ struct App {
     /// Slider positions while being dragged (sent to Soloist on release).
     seek_drag: Option<f64>,
     volume_drag: Option<f64>,
+    /// When the volume was last sent to Soloist during a drag (Unix ms).
+    volume_sent_at: u64,
     status: String,
     colors: theme::Colors,
     /// Where the desktop's colours come from ("Noctalia", "your KDE accent
@@ -1295,7 +1297,20 @@ impl App {
                     }
                 }
             }
-            Msg::VolumeDrag(v) => self.volume_drag = Some(v),
+            Msg::VolumeDrag(v) => {
+                self.volume_drag = Some(v);
+                // Live while dragging, but at most every 60 ms so Soloist isn't
+                // flooded; the release below always sends the final value.
+                let now = now_ms();
+                if let Some(r) = &self.remote
+                    && now.saturating_sub(self.volume_sent_at) >= 60
+                    && v as u8 != self.now.volume
+                {
+                    r.set_volume(v as u8);
+                    self.now.volume = v as u8;
+                    self.volume_sent_at = now;
+                }
+            }
             Msg::VolumeRelease => {
                 if let (Some(v), Some(r)) = (self.volume_drag.take(), &self.remote) {
                     r.set_volume(v as u8);
