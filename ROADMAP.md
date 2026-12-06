@@ -94,7 +94,7 @@ First release (user aims for 2026-12-05 evening): Linux, build from source. Chec
 - [x] Setup screen (built 2026-12-05, src/setup.rs; shown when there's no config, or with `--setup`):
   Welcome → your Spotify app (dashboard link, copyable redirect URI, Client ID check) → Soloist checklist
   (installed / API key saved via `soloist setup-api-key` / running, can write + start the systemd user unit /
-  linked, ticks itself every 2 s) → sign in → done. Still to do: expiry warning, non-Linux Soloist start.
+  linked, ticks itself every 2 s) → sign in → done. Expiry warning done 2026-12-05 (notice bar 14 days ahead, auto-installs a newer download, date in Settings); Windows Soloist start done; macOS start still to do.
   Original note: first-run onboarding instead of hand-writing config.toml. Steps: Premium check,
   create your own Spotify developer app + paste Client ID (redirect URI shown to copy), Soloist API key,
   get Soloist, sign in. Re-shown when something is missing (no Soloist, expired build, bad key)
