@@ -14,7 +14,7 @@ use crate::theme::Colors;
 
 pub const REDIRECT_URI: &str = "http://127.0.0.1:8888/callback";
 const DASHBOARD_URL: &str = "https://developer.spotify.com/dashboard";
-const SOLOIST_DOWNLOADS_URL: &str =
+pub const SOLOIST_DOWNLOADS_URL: &str =
     "https://developer.spotify.com/documentation/soloist/reference/downloads-and-updates";
 const SOLOIST_GUIDE_URL: &str = "https://developer.spotify.com/documentation/soloist/tutorials/getting-started";
 /// What the Soloist service is started with (Undercurrent's defaults).
@@ -248,7 +248,13 @@ fn unit_path() -> Option<PathBuf> {
 }
 
 /// Find the soloist program: on PATH, or where people tend to unpack it.
-fn find_soloist() -> Option<PathBuf> {
+pub fn find_soloist() -> Option<PathBuf> {
+    // The copy Undercurrent unzipped last, if it's still there.
+    if let Some(p) = crate::spotify::load_config().ok().and_then(|c| c.soloist_path).map(PathBuf::from) {
+        if p.is_file() {
+            return Some(p);
+        }
+    }
     let exe = if cfg!(windows) { "soloist.exe" } else { "soloist" };
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect())
@@ -307,19 +313,73 @@ pub fn soloist_download() -> Option<PathBuf> {
         .map(|(_, p)| p)
 }
 
-/// Unzip a Soloist download into `install_dir()` and return the program's path.
+/// Unzip a Soloist download into its own folder under `install_dir()` (a
+/// running Soloist can't be overwritten on Windows, so each version gets a
+/// fresh folder), remember it as the one to use, and return its path.
 pub async fn unpack_soloist(zip_path: PathBuf) -> Result<PathBuf, String> {
     tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
-        let dest = install_dir().ok_or("no folder to unzip into")?;
+        let stem = zip_path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or("soloist".into());
+        let dest = install_dir().ok_or("no folder to unzip into")?.join(stem);
         let file = std::fs::File::open(&zip_path).map_err(|e| e.to_string())?;
         let mut archive = zip::ZipArchive::new(file)
             .map_err(|e| format!("{} isn't a zip file Undercurrent can open ({e})", zip_path.display()))?;
+        let _ = std::fs::remove_dir_all(&dest); // a half-finished earlier attempt
         std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
         archive.extract(&dest).map_err(|e| format!("couldn't unzip it: {e}"))?;
-        find_soloist().ok_or_else(|| "the zip didn't contain the Soloist program".to_string())
+        let exe = if cfg!(windows) { "soloist.exe" } else { "soloist" };
+        let bin = find_in(&dest, exe, 3).ok_or("the zip didn't contain the Soloist program")?;
+        save_config("soloist_path", Some(&bin.to_string_lossy())).map_err(|e| e.to_string())?;
+        Ok(bin)
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Find a file by name in a folder or its subfolders (up to `depth` deep).
+fn find_in(dir: &std::path::Path, name: &str, depth: usize) -> Option<PathBuf> {
+    let entries: Vec<_> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).collect();
+    entries.iter().find(|p| p.is_file() && p.file_name().is_some_and(|n| n == name)).cloned().or_else(|| {
+        (depth > 0).then(|| entries.iter().filter(|p| p.is_dir()).find_map(|d| find_in(d, name, depth - 1))).flatten()
+    })
+}
+
+/// Did Undercurrent install this Soloist (so it may replace it with a newer download)?
+pub fn soloist_is_ours(bin: &std::path::Path) -> bool {
+    install_dir().is_some_and(|d| bin.starts_with(d))
+}
+
+/// When Soloist stops working: its builds expire 90 days after the build date
+/// that `soloist --version` prints ("… build 1796407327 (20261204) …").
+/// Counted as 89 days, so a warning is never late.
+pub async fn soloist_expiry() -> Option<chrono::NaiveDate> {
+    // For testing the warning: UNDERCURRENT_SOLOIST_EXPIRES=2026-12-10
+    if let Ok(d) = std::env::var("UNDERCURRENT_SOLOIST_EXPIRES") {
+        return chrono::NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok();
+    }
+    let bin = find_soloist()?;
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.arg("--version");
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let out = cmd.output().await.ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let built = text
+        .split(['(', ')'])
+        .find(|part| part.len() == 8 && part.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y%m%d").ok())?;
+    Some(built + chrono::Days::new(89))
+}
+
+/// A Soloist download in Downloads that's newer than the Soloist in use, if
+/// Undercurrent installed that one (otherwise the package manager updates it).
+pub fn newer_soloist_download() -> Option<PathBuf> {
+    let bin = find_soloist()?;
+    if !soloist_is_ours(&bin) {
+        return None;
+    }
+    let installed = std::fs::metadata(&bin).ok()?.modified().ok()?;
+    let zip = soloist_download()?;
+    (std::fs::metadata(&zip).ok()?.modified().ok()? > installed).then_some(zip)
 }
 
 /// Has Soloist been linked to a Spotify account?

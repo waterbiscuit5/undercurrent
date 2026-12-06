@@ -174,6 +174,11 @@ enum Msg {
     UpdateRestart,
     /// Something on the settings page.
     Settings(settings::Msg),
+    /// Soloist's expiry date (from its build date).
+    SoloistExpiry(Option<chrono::NaiveDate>),
+    /// A newer Soloist download was unzipped (or couldn't be).
+    SoloistUpdated(Result<std::path::PathBuf, String>),
+    OpenLink(&'static str),
     /// Notice bar buttons.
     StartSoloist,
     SoloistStarted(Result<String, String>),
@@ -445,6 +450,11 @@ struct App {
     offline: bool,
     /// Signing in failed for a reason other than being offline.
     sign_in_error: Option<String>,
+    /// When this Soloist build stops working.
+    soloist_expires: Option<chrono::NaiveDate>,
+    /// Swapping in a newer Soloist download is in progress / failed for this zip.
+    updating_soloist: bool,
+    soloist_update_failed: Option<std::path::PathBuf>,
     /// Starting Soloist from the notice bar is in progress.
     starting_soloist: bool,
     /// When `status` last changed (Unix ms); short messages fade after a few seconds.
@@ -769,6 +779,27 @@ impl App {
                 }
                 self.status.clear();
                 self.sign_in_error = Some(e);
+            }
+            Msg::SoloistExpiry(d) => {
+                if let Some(d) = d {
+                    log::info!("Soloist build expires {d}");
+                }
+                self.soloist_expires = d;
+            }
+            Msg::OpenLink(url) => setup::open_url(url),
+            Msg::SoloistUpdated(r) => {
+                self.updating_soloist = false;
+                match r {
+                    Ok(bin) => {
+                        self.status = "Installed the new Soloist; restarting it…".into();
+                        self.starting_soloist = true;
+                        return Task::perform(setup::start_soloist(bin), Msg::SoloistStarted);
+                    }
+                    Err(e) => {
+                        self.soloist_update_failed = setup::soloist_download();
+                        self.status = format!("Couldn't install the new Soloist: {e}");
+                    }
+                }
             }
             Msg::StartSoloist => {
                 let Some(bin) = setup::check().binary else {
@@ -1174,6 +1205,16 @@ impl App {
                 }
             }
             Msg::CheckTheme => {
+                // Expiring soon and a newer Soloist downloaded? Swap it in.
+                if self.soloist_days_left().is_some_and(|d| d <= SOLOIST_WARN_DAYS) && !self.updating_soloist {
+                    if let Some(zip) =
+                        setup::newer_soloist_download().filter(|z| Some(z) != self.soloist_update_failed.as_ref())
+                    {
+                        self.updating_soloist = true;
+                        self.status = "Found a new Soloist in Downloads, installing it…".into();
+                        return Task::perform(setup::unpack_soloist(zip), Msg::SoloistUpdated);
+                    }
+                }
                 if !self.status.is_empty() && now_ms().saturating_sub(self.status_at) > STATUS_FADE_MS {
                     self.status.clear();
                 }
@@ -1246,6 +1287,8 @@ impl App {
                 remote.get_queue(QUEUE_LEN);
                 self.remote = Some(remote);
                 self.soloist_down_since = None;
+                // (Re)read the expiry: this may be a newly installed Soloist.
+                return Task::perform(setup::soloist_expiry(), Msg::SoloistExpiry);
             }
             soloist::Event::Disconnected(reason) => {
                 // The notice bar says so if it stays down; details go to the log.
@@ -2336,6 +2379,11 @@ impl App {
         .into()
     }
 
+    /// Days until this Soloist build stops working (negative once it has).
+    fn soloist_days_left(&self) -> Option<i64> {
+        self.soloist_expires.map(|d| (d - chrono::Local::now().date_naive()).num_days())
+    }
+
     /// A bar for problems that stop Undercurrent working, worded plainly, with a
     /// button to fix it where there is one. Only the most important one shows.
     fn notice_bar(&self) -> Option<Element<'_, Msg>> {
@@ -2364,6 +2412,26 @@ impl App {
                 buttons.push((label, (!self.starting_soloist).then_some(Msg::StartSoloist)));
                 buttons.push(("Open setup", Some(Msg::OpenSetup)));
                 "Spotify Soloist isn't running, so nothing can play.".into()
+            }
+        } else if let Some(days) = self.soloist_days_left().filter(|d| *d <= SOLOIST_WARN_DAYS) {
+            let ours = setup::find_soloist().is_some_and(|b| setup::soloist_is_ours(&b));
+            let how = if ours {
+                buttons.push(("Download page", Some(Msg::OpenLink(setup::SOLOIST_DOWNLOADS_URL))));
+                "Download the new one into Downloads and Undercurrent installs it for you."
+            } else {
+                "Update it the way you installed it (e.g. spotify-soloist-bin from the AUR)."
+            };
+            if self.updating_soloist {
+                "Installing the new Soloist…".into()
+            } else if days < 0 {
+                format!("This Soloist build has expired, so nothing can play. {how}")
+            } else {
+                let when = match days {
+                    0 => "today".to_string(),
+                    1 => "tomorrow".to_string(),
+                    n => format!("in {n} days"),
+                };
+                format!("Spotify Soloist stops working {when} (builds last 90 days). {how}")
             }
         } else if self.soloist_unlinked && self.remote.is_some() {
             format!(
@@ -2673,6 +2741,7 @@ impl App {
                         harbor: theme::force_harbor() || self.theme_source.is_none(),
                         desktop_source: self.theme_source,
                         soloist_running: self.remote.is_some(),
+                        soloist_expires: self.soloist_expires,
                         soloist_linked: self.soloist_logged_in
                             || (!self.soloist_unlinked && setup::soloist_linked()),
                         account: self.user_name.as_deref().filter(|_| self.api.is_some()),
@@ -4027,6 +4096,9 @@ fn window_handle_task() -> Task<Msg> {
     #[allow(unreachable_code)]
     Task::none()
 }
+
+/// Warn this many days before the Soloist build expires.
+const SOLOIST_WARN_DAYS: i64 = 14;
 
 /// Short status messages fade after this long.
 const STATUS_FADE_MS: u64 = 6000;
