@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/undercurrent.svg" width="128" alt="Undercurrent icon"></p>
+
 # Undercurrent
 
 A lightweight Spotify desktop client written in Rust. Music for the background:
