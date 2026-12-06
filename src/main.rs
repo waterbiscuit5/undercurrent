@@ -8,6 +8,7 @@ mod cache;
 mod lastfm;
 mod mpris;
 mod soloist;
+mod settings;
 mod setup;
 mod spotify;
 mod theme;
@@ -83,6 +84,7 @@ enum View {
     Tracks(Source),
     Artist(String), // artist id
     Search(String), // query
+    Settings,
 }
 
 /// What a right-click menu item does.
@@ -148,7 +150,7 @@ enum Msg {
     /// Picked a playlist (by id) in the picker.
     AddToPlaylist(String),
     AddedToPlaylist(String, Track, Result<(), String>),
-    UserId(Result<String, String>),
+    UserId(Result<(String, String), String>),
     /// The first-run setup screen.
     Setup(setup::Msg),
     /// GitHub answered "is there a newer version?".
@@ -157,6 +159,10 @@ enum Msg {
     UpdateClicked,
     UpdateApplied(Result<update::Applied, String>),
     UpdateRestart,
+    /// Something on the settings page.
+    Settings(settings::Msg),
+    /// "Check for updates" on the settings page got an answer.
+    ManualUpdateChecked(Result<Option<update::Release>, String>),
     /// Clicked a track: play it and carry on through its list.
     PlayTrack(Source, usize),
     /// Web API couldn't start it in context; fall back to just this track.
@@ -393,8 +399,12 @@ struct App {
     picker: Option<Picker>,
     /// Liked Songs as a set, for the ♥ buttons (kept in step with the list).
     liked: HashSet<String>,
-    /// Your Spotify user id (which playlists you can add to).
+    /// Your Spotify user id (which playlists you can add to) and display name.
     user_id: Option<String>,
+    user_name: Option<String>,
+    /// Settings page: cover cache size (once measured), last update-check result.
+    cache_bytes: Option<u64>,
+    update_note: String,
     /// First-run setup, shown instead of the player until it's done.
     setup: Option<setup::Setup>,
     /// Soloist said it isn't logged in to a Spotify account.
@@ -442,6 +452,10 @@ struct App {
 impl App {
     fn boot() -> (Self, Task<Msg>) {
         let force_setup = std::env::args().any(|a| a == "--setup");
+        let config = spotify::load_config();
+        if let Ok(cfg) = &config {
+            theme::set_force_harbor(cfg.theme.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("harbor")));
+        }
         let mut app = Self {
             ws_url: soloist::DEFAULT_WS.to_string(),
             device_name: "Undercurrent".to_string(),
@@ -450,7 +464,7 @@ impl App {
             history: vec![View::Home],
             ..Self::default()
         };
-        match spotify::load_config() {
+        match config {
             Ok(cfg) if !force_setup && !cfg.client_id.trim().is_empty() => {
                 let task = app.start(cfg);
                 (app, task)
@@ -571,7 +585,7 @@ impl App {
                 lists.extend(self.tracks.get(&Source::ArtistLiked(id.clone())));
             }
             View::Search(q) => lists.extend(self.tracks.get(&Source::Search(q.clone()))),
-            View::Home => {}
+            View::Home | View::Settings => {}
         }
         // Count the header cover too: an album's only becomes known once it loads.
         let has_header = self.header_entry(self.current()).is_some() as usize;
@@ -734,6 +748,18 @@ impl App {
             Msg::UpdateApplied(Err(e)) => {
                 self.update_state = UpdateState::Failed;
                 self.status = format!("Update failed: {e}");
+            }
+            Msg::Settings(m) => return self.on_settings(m),
+            Msg::ManualUpdateChecked(r) => {
+                self.update_note = match &r {
+                    Ok(Some(rel)) => format!("Version {} is out: use the button at the top", rel.version),
+                    Ok(None) => "You're up to date".into(),
+                    Err(e) => format!("Couldn't check: {e}"),
+                };
+                if let Ok(rel) = r {
+                    self.update = rel;
+                    self.update_state = UpdateState::Available;
+                }
             }
             Msg::UpdateRestart => {
                 update::restart(&update::install_kind());
@@ -980,7 +1006,10 @@ impl App {
                     Err(e) => self.status = format!("Couldn't add to {name}: {e}"),
                 }
             }
-            Msg::UserId(Ok(id)) => self.user_id = Some(id),
+            Msg::UserId(Ok((id, name))) => {
+                self.user_id = Some(id);
+                self.user_name = Some(name);
+            }
             Msg::UserId(Err(e)) => log::warn!("user id: {e}"),
             Msg::PlayTrack(source, index) => return self.play_track(source, index),
             Msg::PlayTrackFailed(uri, e) => {
@@ -1221,10 +1250,18 @@ impl App {
     /// Fetch a page's data if we don't have it. Liked Songs and playlists are
     /// refreshed once per session even when the disk cache already has them.
     fn ensure_loaded(&mut self, view: &View) -> Task<Msg> {
+        if *view == View::Settings {
+            // Measure the cover cache for the Storage row.
+            return Task::perform(
+                async { image_cache_dir().map_or(0, |d| dir_size(&d)) },
+                |n| Msg::Settings(settings::Msg::CacheSize(n)),
+            );
+        }
         let Some(api) = self.api.clone() else {
             return Task::none(); // signed in yet? SignedIn calls this again.
         };
         let have = match view {
+            View::Settings => true,
             View::Home => self.home_fresh,
             View::Tracks(s @ (Source::Liked | Source::Playlist(_))) => self.fresh.contains(s),
             View::Tracks(Source::Album(id)) => self.albums.contains_key(id),
@@ -1237,6 +1274,7 @@ impl App {
         }
         let err = |e: anyhow::Error| format!("{e:#}");
         match view.clone() {
+            View::Settings => Task::none(), // handled above
             View::Home => {
                 let recent = {
                     let api = api.clone();
@@ -1290,6 +1328,59 @@ impl App {
     }
 
     /// Take new home entries; their playlists become known (for page titles).
+    fn on_settings(&mut self, m: settings::Msg) -> Task<Msg> {
+        use settings::Msg as M;
+        match m {
+            M::SetHarbor(on) => {
+                if let Err(e) = setup::save_config("theme", on.then_some("harbor")) {
+                    self.status = format!("Couldn't save the setting: {e:#}");
+                }
+                theme::set_force_harbor(on);
+                self.colors = theme::load().unwrap_or_default();
+                self.theme_modified = theme::modified();
+            }
+            M::RunSetup => {
+                let mut s = setup::Setup::new(self.client_id.clone());
+                s.step = setup::Step::SpotifyApp;
+                self.setup = Some(s);
+            }
+            M::ClearCache => {
+                self.cache_bytes = None;
+                return Task::perform(
+                    async {
+                        if let Some(dir) = image_cache_dir() {
+                            let _ = tokio::fs::remove_dir_all(&dir).await;
+                        }
+                        0
+                    },
+                    |n| Msg::Settings(M::CacheSize(n)),
+                );
+            }
+            M::CacheSize(n) => self.cache_bytes = Some(n),
+            M::SignOut => {
+                if let Err(e) = spotify::sign_out() {
+                    self.status = format!("Couldn't sign out: {e:#}");
+                    return Task::none();
+                }
+                self.api = None;
+                self.user_id = None;
+                self.user_name = None;
+                let mut s = setup::Setup::new(self.client_id.clone());
+                s.step = setup::Step::SignIn;
+                self.setup = Some(s);
+            }
+            M::CheckUpdates => {
+                self.update_note = "Checking…".into();
+                return Task::perform(
+                    async { update::check(update::install_kind()).await.map_err(|e| format!("{e:#}")) },
+                    Msg::ManualUpdateChecked,
+                );
+            }
+            M::OpenUrl(url) => setup::open_url(url),
+        }
+        Task::none()
+    }
+
     fn on_setup(&mut self, m: setup::Msg) -> Task<Msg> {
         use setup::{Msg as M, Step};
         let unlinked = self.soloist_unlinked;
@@ -2074,10 +2165,20 @@ impl App {
         // Home + search in the middle; the update button (when there is one) on the
         // right, with an equal space on the left so the middle stays centred.
         let middle = row![home, pill].spacing(8).align_y(Alignment::Center);
-        let update_btn: Element<'_, Msg> = match self.update_button() {
-            Some(b) => container(b).align_right(Length::Fill).into(),
-            None => space().width(Length::Fill).into(),
-        };
+        let on_settings = *self.current() == View::Settings;
+        let gear = button(icon(&ICONS.settings, 20.0, if on_settings { c.fg } else { c.fg_dim }))
+            .width(40)
+            .height(40)
+            .padding(0)
+            .style(move |_, status| button::Style {
+                background: matches!(status, button::Status::Hovered)
+                    .then(|| Color { a: 0.12, ..c.fg }.into()),
+                border: iced::Border { radius: 20.0.into(), ..Default::default() },
+                ..button::Style::default()
+            })
+            .on_press(Msg::Navigate(View::Settings));
+        let right = row![].push(self.update_button()).push(gear).spacing(10).align_y(Alignment::Center);
+        let update_btn: Element<'_, Msg> = container(right).align_right(Length::Fill).into();
         container(
             row![space().width(Length::Fill), middle, update_btn].align_y(Alignment::Center),
         )
@@ -2269,6 +2370,7 @@ impl App {
         // Title row: back, title, optional Play; subtitle below.
         let (title, subtitle, play): (String, Element<'_, Msg>, Option<String>) = match view {
             View::Home => (greeting(), dim(String::new(), c), None),
+            View::Settings => ("Settings".into(), dim(String::new(), c), None),
             View::Tracks(Source::Liked) => (
                 "Liked Songs".into(),
                 dim(self.count_label(&Source::Liked), c),
@@ -2352,6 +2454,21 @@ impl App {
         let loading = self.pending.contains(view);
         let body: Element<'_, Msg> = match view {
             View::Home => page_scroll(self.home_body()),
+            View::Settings => page_scroll(
+                settings::view(
+                    settings::Info {
+                        harbor: theme::force_harbor() || theme::modified().is_none(),
+                        desktop_colors: theme::modified().is_some(),
+                        soloist_running: self.remote.is_some(),
+                        soloist_linked: !self.soloist_unlinked && setup::soloist_linked(),
+                        account: self.user_name.as_deref().filter(|_| self.api.is_some()),
+                        cache_bytes: self.cache_bytes,
+                        update_note: &self.update_note,
+                    },
+                    self.colors,
+                )
+                .map(Msg::Settings),
+            ),
             View::Tracks(source) => {
                 let list: Element<'_, Msg> = match self.tracks.get(source) {
                     Some(tracks) => self.track_list(source, tracks),
@@ -3571,6 +3688,13 @@ async fn fetch_image(url: String) -> Result<image::Handle, String> {
     Ok(image::Handle::from_bytes(bytes))
 }
 
+/// Total size of the files in a folder (not recursive; the image cache is flat).
+fn dir_size(dir: &std::path::Path) -> u64 {
+    std::fs::read_dir(dir)
+        .map(|rd| rd.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum())
+        .unwrap_or(0)
+}
+
 fn image_cache_dir() -> Option<std::path::PathBuf> {
     dirs::cache_dir().map(|d| d.join("undercurrent/images"))
 }
@@ -3730,6 +3854,7 @@ struct Icons {
     repeat_one: svg::Handle,
     heart: svg::Handle,
     heart_filled: svg::Handle,
+    settings: svg::Handle,
     plus: svg::Handle,
 }
 
@@ -3751,6 +3876,7 @@ static ICONS: LazyLock<Icons> = LazyLock::new(|| {
         repeat: h(include_bytes!("../assets/icons/repeat.svg")),
         repeat_one: h(include_bytes!("../assets/icons/repeat-one.svg")),
         heart: h(include_bytes!("../assets/icons/heart.svg")),
+        settings: h(include_bytes!("../assets/icons/settings.svg")),
         heart_filled: h(include_bytes!("../assets/icons/heart-filled.svg")),
         plus: h(include_bytes!("../assets/icons/plus.svg")),
     }

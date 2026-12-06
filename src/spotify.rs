@@ -57,6 +57,14 @@ async fn online() -> bool {
         .is_ok()
 }
 
+/// Forget the saved Spotify login (next sign-in opens the browser).
+pub fn sign_out() -> Result<()> {
+    match std::fs::remove_file(token_path()?) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
 #[derive(Deserialize)]
 pub struct Config {
     pub client_id: String,
@@ -65,6 +73,9 @@ pub struct Config {
     pub device_name: Option<String>,
     /// Last.fm API key, for "Because you listen to…" rows (optional).
     pub lastfm_api_key: Option<String>,
+    /// "harbor" always uses the built-in Harbor theme; otherwise Undercurrent
+    /// follows the desktop's colours (Noctalia) when it can.
+    pub theme: Option<String>,
 }
 
 pub fn load_config() -> Result<Config> {
@@ -582,10 +593,12 @@ impl Api {
         Ok(r["tracks"]["items"].as_array().and_then(|a| a.first()).and_then(parse_track))
     }
 
-    /// Your Spotify user id (to know which playlists are yours).
-    pub async fn user_id(&self) -> Result<String> {
+    /// Your Spotify user id (to know which playlists are yours) and display name.
+    pub async fn user_id(&self) -> Result<(String, String)> {
         let me = self.get(&format!("{API}/me")).await?;
-        me["id"].as_str().map(str::to_string).context("no id in /me")
+        let id = me["id"].as_str().context("no id in /me")?.to_string();
+        let name = me["display_name"].as_str().filter(|n| !n.is_empty()).unwrap_or(&id).to_string();
+        Ok((id, name))
     }
 
     /// Like (save) or unlike a song. Since February 2026 this is one
