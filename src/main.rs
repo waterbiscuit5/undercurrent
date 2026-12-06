@@ -1,3 +1,6 @@
+// Release builds on Windows: no console window behind the app.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 //! Undercurrent: a lightweight Spotify interface.
 //!
 //! Audio comes from Spotify Soloist (official headless player, running as a
@@ -41,6 +44,18 @@ use spotify::{
     SearchResults, Track,
 };
 
+/// Linux: the app id matches undercurrent.desktop, so launchers and Hyprland
+/// rules can find the window. Other systems have no such setting.
+fn platform_window() -> iced::window::settings::PlatformSpecific {
+    #[cfg(target_os = "linux")]
+    return iced::window::settings::PlatformSpecific {
+        application_id: "undercurrent".into(),
+        ..Default::default()
+    };
+    #[allow(unreachable_code)]
+    iced::window::settings::PlatformSpecific::default()
+}
+
 fn main() -> iced::Result {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("undercurrent=info"))
         .init();
@@ -51,11 +66,7 @@ fn main() -> iced::Result {
         .subscription(App::subscription)
         .window(iced::window::Settings {
             size: iced::Size::new(1100.0, 720.0),
-            // Matches undercurrent.desktop, so launchers and Hyprland rules can find the window.
-            platform_specific: iced::window::settings::PlatformSpecific {
-                application_id: "undercurrent".into(),
-                ..Default::default()
-            },
+            platform_specific: platform_window(),
             ..Default::default()
         })
         .run()
