@@ -14,6 +14,7 @@ const LICENSE_URL: &str = "https://github.com/waterbiscuit5/undercurrent/blob/ma
 pub enum Msg {
     /// true = always Harbor, false = match the desktop (Noctalia) when possible.
     SetHarbor(bool),
+    SetOnClose(crate::setup::OnClose),
     DeviceNameInput(String),
     SaveDeviceName,
     RunSetup,
@@ -30,6 +31,7 @@ pub struct Info<'a> {
     /// Where the desktop's colours would come from, if it has any.
     pub desktop_source: Option<&'a str>,
     pub soloist_running: bool,
+    pub on_close: crate::setup::OnClose,
     pub soloist_linked: bool,
     pub soloist_expires: Option<chrono::NaiveDate>,
     pub account: Option<&'a str>,
@@ -88,8 +90,8 @@ fn btn<'a>(label: &'a str, msg: Option<Msg>, c: Colors) -> Element<'a, Msg> {
         .into()
 }
 
-/// Two-way switch: the chosen side is filled with the accent.
-fn choice<'a>(options: [(&'a str, bool, Msg); 2], c: Colors) -> Element<'a, Msg> {
+/// Segmented switch: the chosen option is filled with the accent.
+fn choice<'a>(options: impl IntoIterator<Item = (&'a str, bool, Msg)>, c: Colors) -> Element<'a, Msg> {
     let mut r = row![].spacing(4);
     for (label, on, msg) in options {
         r = r.push(
@@ -148,8 +150,8 @@ pub fn view<'a>(i: Info<'a>, c: Colors) -> Element<'a, Msg> {
         vec![line(
             "Theme".into(),
             Some(match i.desktop_source {
-                Some(src) => format!("Match your desktop (colours from {src}), or always use Harbor's navy and blue"),
-                None => "Your desktop doesn't share a theme colour, so Undercurrent uses Harbor's navy and blue".into(),
+                Some(src) => format!("Match your desktop (colors from {src}), or always use Harbor's navy and blue"),
+                None => "Your desktop doesn't share a theme color, so Undercurrent uses Harbor's navy and blue".into(),
             }),
             choice([("Match my desktop", !i.harbor, Msg::SetHarbor(false)), ("Harbor", i.harbor, Msg::SetHarbor(true))], c),
             c,
@@ -197,6 +199,30 @@ pub fn view<'a>(i: Info<'a>, c: Colors) -> Element<'a, Msg> {
                 },
                 c,
             ),
+            {
+                use crate::setup::OnClose;
+                let o = i.on_close;
+                line(
+                    "When you close Undercurrent".into(),
+                    Some(
+                        match o {
+                            OnClose::Pause => "The music pauses. Soloist stays ready in the background, so it plays the moment you open Undercurrent again",
+                            OnClose::KeepPlaying => "The music keeps going. Control it from Spotify on your phone or another device",
+                            OnClose::StopSoloist => "Soloist closes too, and only runs while Undercurrent is open: lightest, but it takes a few seconds to get ready each time",
+                        }
+                        .into(),
+                    ),
+                    choice(
+                        [
+                            ("Pause", o == OnClose::Pause, Msg::SetOnClose(OnClose::Pause)),
+                            ("Keep playing", o == OnClose::KeepPlaying, Msg::SetOnClose(OnClose::KeepPlaying)),
+                            ("Close Soloist too", o == OnClose::StopSoloist, Msg::SetOnClose(OnClose::StopSoloist)),
+                        ],
+                        c,
+                    ),
+                    c,
+                )
+            },
             line(
                 "Setup".into(),
                 Some("Go through the first-run steps again (Spotify app, Soloist, sign-in)".into()),
@@ -244,8 +270,8 @@ pub fn view<'a>(i: Info<'a>, c: Colors) -> Element<'a, Msg> {
         ),
         line(
             "Source code".into(),
-            Some("Open source under the MIT licence".into()),
-            row![btn("GitHub", Some(Msg::OpenUrl(GITHUB_URL)), c), btn("Licence", Some(Msg::OpenUrl(LICENSE_URL)), c)]
+            Some("Open source under the MIT license".into()),
+            row![btn("GitHub", Some(Msg::OpenUrl(GITHUB_URL)), c), btn("License", Some(Msg::OpenUrl(LICENSE_URL)), c)]
                 .spacing(8)
                 .into(),
             c,

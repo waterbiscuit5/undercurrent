@@ -126,11 +126,11 @@ fn from_accent(accent: Color) -> Colors {
 fn accent() -> Option<(Color, &'static str)> {
     let session = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_uppercase();
     portal_accent()
-        .map(|c| (c, "your system accent colour"))
+        .map(|c| (c, "your system accent color"))
         // Only trust a desktop's own setting while running it: GNOME's has a
         // default ("blue") even on machines that never chose one.
-        .or_else(|| session.contains("KDE").then(kde_accent).flatten().map(|c| (c, "your KDE accent colour")))
-        .or_else(|| session.contains("GNOME").then(gnome_accent).flatten().map(|c| (c, "your GNOME accent colour")))
+        .or_else(|| session.contains("KDE").then(kde_accent).flatten().map(|c| (c, "your KDE accent color")))
+        .or_else(|| session.contains("GNOME").then(gnome_accent).flatten().map(|c| (c, "your GNOME accent color")))
 }
 
 /// The XDG desktop portal's accent colour (GNOME 47+, KDE Plasma 6, …):
@@ -209,7 +209,7 @@ fn accent() -> Option<(Color, &'static str)> {
     use winreg::{RegKey, enums::HKEY_CURRENT_USER};
     let key = RegKey::predef(HKEY_CURRENT_USER).open_subkey("Software\\Microsoft\\Windows\\DWM").ok()?;
     let v: u32 = key.get_value("AccentColor").ok()?;
-    Some((Color::from_rgb8(v as u8, (v >> 8) as u8, (v >> 16) as u8), "your Windows accent colour"))
+    Some((Color::from_rgb8(v as u8, (v >> 8) as u8, (v >> 16) as u8), "your Windows accent color"))
 }
 
 /// macOS: the accent picked in System Settings > Appearance. No value means
@@ -232,7 +232,7 @@ fn accent() -> Option<(Color, &'static str)> {
         "6" => "#ff375f",  // pink
         _ => return None,
     };
-    Some((hex(hex_value)?, "your macOS accent colour"))
+    Some((hex(hex_value)?, "your macOS accent color"))
 }
 
 #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
@@ -303,7 +303,7 @@ mod tests {
             std::env::set_var("XDG_CURRENT_DESKTOP", "KDE");
         }
         let (colors, source) = current();
-        assert_eq!(source, Some("your KDE accent colour"));
+        assert_eq!(source, Some("your KDE accent color"));
         assert_eq!(colors.accent, Color::from_rgb8(61, 174, 233));
         assert!(luminance(colors.bg) < 0.1, "stays dark");
 
