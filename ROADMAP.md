@@ -110,8 +110,27 @@ First release (user aims for 2026-12-05 evening): Linux, build from source. Chec
     rehosted; Spotifast-Soloist does this) is a grey area. Could ask on github.com/spotify/soloist/issues.
     Undercurrent should warn ~2 weeks before expiry and link the page again
   - Not yet read: developer.spotify.com/terms, /policy, /compliance-tips (may have branding/user rules)
+- Goal (user, 2026-12-05): a polished program, "not another mildly confusing github repo that has to be
+  manually updated". Nobody should need Rust; updates should just happen.
+- Release formats (decided 2026-12-05):
+  - [ ] Windows: .exe installer (NSIS; per-user install, no admin). MSI considered and skipped (it's for IT/enterprise rollout)
+  - [ ] macOS: .dmg (Apple Silicon only, matching Soloist)
+  - [ ] Linux: AppImage, AUR package, Flatpak (Flathub)
+  - Tooling idea: cargo-packager builds exe (NSIS), dmg and AppImage from one config; AUR = PKGBUILD,
+    Flatpak = manifest. GitHub Actions builds and attaches them to each tagged release
+- [ ] In-app update check: look for a newer GitHub release on startup, "Update available" button
+  (AUR/Flathub update through the system instead)
+- [ ] Soloist expiry: read the build date (`soloist --version`), warn ~2 weeks before the 90 days, link/download the new build
+- [ ] Settings page: rerun setup, device name, cache size, About + version
+- [ ] Friendly errors with fix buttons (e.g. "Soloist isn't running [Start it]") instead of raw status text
+- [ ] Loading screen
+- Can't fix: every user needs their own Spotify developer app (dev mode = 5 users; extended quota is for
+  businesses). Unsigned builds show SmartScreen (Windows) / right-click → Open (macOS) warnings; Apple
+  developer account is $99/yr if that ever matters
 - Packages: Flatpak AND native apps for Windows, macOS (Apple Silicon only, matching Soloist) and Linux
   (user, 2026-12-05). Cross-platform gaps to fill:
+  - [ ] Make it compile on Windows/macOS at all: mpris-server (D-Bus) and libc are Linux-only, so gate
+    them with cfg(target_os = "linux"); setup's Soloist start uses systemd (Linux only)
   - [ ] Media keys on Windows and macOS: MPRIS is Linux-only. Windows needs SMTC, macOS
     MPNowPlayingInfoCenter (the souvlaki crate covers all three, so it could replace mpris.rs everywhere)
   - [ ] Built-in default theme: colours come from noctalia.css, which only exists on this machine.

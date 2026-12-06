@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Undercurrent
+GenericName=Music Player
+Comment=Lightweight Spotify player, playing through Spotify Soloist
+Exec=undercurrent
+Icon=undercurrent
+Terminal=false
+Categories=Audio;Music;Player;AudioVideo;
+Keywords=spotify;music;player;
+StartupWMClass=undercurrent
