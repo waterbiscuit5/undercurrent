@@ -1,0 +1,505 @@
+//! First-run setup: walks a new user through everything Undercurrent needs
+//! (their own Spotify app, Soloist and its API key, signing in), instead of
+//! writing config.toml by hand. Shown when there's no config, or with --setup.
+
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use iced::{
+    Alignment, Color, Element, Length,
+    widget::{button, column, container, row, space, svg, text, text_input},
+};
+
+use crate::theme::Colors;
+
+pub const REDIRECT_URI: &str = "http://127.0.0.1:8888/callback";
+const DASHBOARD_URL: &str = "https://developer.spotify.com/dashboard";
+const SOLOIST_DOWNLOADS_URL: &str =
+    "https://developer.spotify.com/documentation/soloist/reference/downloads-and-updates";
+const SOLOIST_GUIDE_URL: &str = "https://developer.spotify.com/documentation/soloist/tutorials/getting-started";
+/// What the Soloist service is started with (Undercurrent's defaults).
+const SOLOIST_ARGS: &str = "--device-name Undercurrent --ws 127.0.0.1:24879 --cache-size 1024";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Welcome,
+    SpotifyApp,
+    Soloist,
+    SignIn,
+    Done,
+}
+
+#[derive(Debug, Clone)]
+pub enum Msg {
+    Next,
+    Back,
+    ClientIdInput(String),
+    OpenUrl(&'static str),
+    CopyRedirect,
+    ApiKeyInput(String),
+    SaveKey,
+    KeySaved(Result<(), String>),
+    StartSoloist,
+    SoloistStarted(Result<String, String>),
+    Recheck,
+    SignIn,
+    Finish,
+}
+
+/// What's in place for Soloist, from files on disk (cheap; re-checked every few seconds).
+#[derive(Debug, Clone, Default)]
+pub struct Checks {
+    pub binary: Option<PathBuf>,
+    pub key_saved: bool,
+    pub service_installed: bool,
+    pub linked: bool,
+}
+
+pub struct Setup {
+    pub step: Step,
+    pub client_id: String,
+    pub api_key: String,
+    pub checks: Checks,
+    /// Something is running (saving the key, starting Soloist, signing in).
+    pub busy: bool,
+    /// Last result or error to show under the current step.
+    pub note: String,
+}
+
+impl Setup {
+    pub fn new(client_id: String) -> Self {
+        Self {
+            step: Step::Welcome,
+            client_id,
+            api_key: String::new(),
+            checks: check(),
+            busy: false,
+            note: String::new(),
+        }
+    }
+}
+
+/// Spotify Client IDs are 32 hex characters.
+pub fn valid_client_id(s: &str) -> bool {
+    let s = s.trim();
+    s.len() == 32 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn config_path() -> Result<PathBuf> {
+    Ok(dirs::config_dir().context("no config dir")?.join("undercurrent/config.toml"))
+}
+
+/// Save the Client ID into config.toml, keeping any other settings already there.
+pub fn save_client_id(id: &str) -> Result<()> {
+    let path = config_path()?;
+    let mut table: toml::Table = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| t.parse().ok())
+        .unwrap_or_default();
+    table.insert("client_id".into(), toml::Value::String(id.trim().to_string()));
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    std::fs::write(&path, toml::to_string(&table)?)?;
+    Ok(())
+}
+
+/// Soloist's data folder (where it keeps its API key and login).
+fn soloist_data() -> Option<PathBuf> {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(dirs::data_dir)
+        .map(|d| d.join("soloist"))
+}
+
+fn unit_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("systemd/user/soloist.service"))
+}
+
+/// Find the soloist program: on PATH, or where people tend to unpack it.
+fn find_soloist() -> Option<PathBuf> {
+    let exe = if cfg!(windows) { "soloist.exe" } else { "soloist" };
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    if let Some(home) = dirs::home_dir() {
+        dirs.push(home.join(".local/bin"));
+        dirs.push(home.join("soloist"));
+    }
+    dirs.push("/opt/soloist".into());
+    dirs.into_iter().map(|d| d.join(exe)).find(|p| p.is_file())
+}
+
+pub fn check() -> Checks {
+    let data = soloist_data();
+    Checks {
+        binary: find_soloist(),
+        key_saved: data.as_ref().is_some_and(|d| d.join("credentials/api_key").is_file()),
+        service_installed: unit_path().is_some_and(|p| p.is_file()),
+        // Soloist makes a folder per Spotify user once it's been picked in the Spotify app.
+        linked: data
+            .as_ref()
+            .and_then(|d| std::fs::read_dir(d.join("settings/Users")).ok())
+            .is_some_and(|mut entries| entries.next().is_some()),
+    }
+}
+
+/// `soloist setup-api-key`, with the key on stdin. Restarts the service if
+/// there is one, so it picks the key up.
+pub async fn save_api_key(bin: PathBuf, key: String) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    let mut child = tokio::process::Command::new(&bin)
+        .arg("setup-api-key")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("couldn't run {}: {e}", bin.display()))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(format!("{}\n", key.trim()).as_bytes()).await.map_err(|e| e.to_string())?;
+    }
+    let out = child.wait_with_output().await.map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("Soloist didn't accept the key: {}", err.trim()));
+    }
+    if unit_path().is_some_and(|p| p.is_file()) {
+        let _ = systemctl(&["restart", "soloist.service"]).await;
+    }
+    Ok(())
+}
+
+async fn systemctl(args: &[&str]) -> Result<(), String> {
+    let out = tokio::process::Command::new("systemctl")
+        .arg("--user")
+        .args(args)
+        .output()
+        .await
+        .map_err(|e| format!("couldn't run systemctl: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+/// Run Soloist in the background as a systemd user service (Linux): write the
+/// unit if there isn't one, then enable and start it.
+pub async fn start_soloist(bin: PathBuf) -> Result<String, String> {
+    if !cfg!(target_os = "linux") {
+        return Err(format!("Start it yourself for now: {} {SOLOIST_ARGS}", bin.display()));
+    }
+    let unit = unit_path().ok_or("no config folder")?;
+    if !unit.is_file() {
+        let contents = format!(
+            "[Unit]\nDescription=Spotify Soloist (headless player for Undercurrent)\n\
+             After=network-online.target pipewire.service\n\n\
+             [Service]\nExecStart={} {SOLOIST_ARGS}\nRestart=on-failure\n\n\
+             [Install]\nWantedBy=default.target\n",
+            bin.display()
+        );
+        std::fs::create_dir_all(unit.parent().unwrap()).map_err(|e| e.to_string())?;
+        std::fs::write(&unit, contents).map_err(|e| e.to_string())?;
+        systemctl(&["daemon-reload"]).await?;
+    }
+    systemctl(&["enable", "--now", "soloist.service"]).await?;
+    // `enable --now` doesn't restart one that's already running but stuck.
+    systemctl(&["restart", "soloist.service"]).await?;
+    Ok("Soloist is starting…".into())
+}
+
+pub fn open_url(url: &str) {
+    let result = if cfg!(target_os = "macos") {
+        std::process::Command::new("open").arg(url).spawn()
+    } else if cfg!(windows) {
+        std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn()
+    } else {
+        std::process::Command::new("xdg-open").arg(url).spawn()
+    };
+    if let Err(e) = result {
+        log::warn!("couldn't open {url}: {e}");
+    }
+}
+
+static LOGO: std::sync::LazyLock<svg::Handle> =
+    std::sync::LazyLock::new(|| svg::Handle::from_memory(include_bytes!("../assets/undercurrent.svg")));
+
+/// The setup screen: one centred card per step.
+pub fn view<'a>(s: &'a Setup, c: Colors, soloist_running: bool) -> Element<'a, Msg> {
+    let (number, title, body): (usize, &str, Element<'a, Msg>) = match s.step {
+        Step::Welcome => (0, "Welcome to Undercurrent", welcome(c)),
+        Step::SpotifyApp => (1, "Your Spotify app", spotify_app(s, c)),
+        Step::Soloist => (2, "Spotify Soloist", soloist(s, c, soloist_running)),
+        Step::SignIn => (3, "Sign in", sign_in(s, c)),
+        Step::Done => (4, "You're all set", done(c)),
+    };
+
+    // Back / Continue along the bottom.
+    let can_next = match s.step {
+        Step::Welcome => true,
+        Step::SpotifyApp => valid_client_id(&s.client_id),
+        Step::Soloist => soloist_running && s.checks.linked,
+        Step::SignIn | Step::Done => false,
+    };
+    let mut nav = row![].spacing(10).align_y(Alignment::Center);
+    if !matches!(s.step, Step::Welcome | Step::Done) {
+        nav = nav.push(button(text("Back").size(14)).padding([9, 18]).style(button::text).on_press(Msg::Back));
+    }
+    nav = nav.push(space().width(Length::Fill));
+    if s.step == Step::Soloist && !can_next {
+        // Let people carry on and sort Soloist out later.
+        nav = nav.push(
+            button(text("Skip for now").size(14)).padding([9, 18]).style(button::text).on_press(Msg::Next),
+        );
+    }
+    match s.step {
+        Step::SignIn | Step::Done => {}
+        Step::Welcome => nav = nav.push(primary("Get started", Some(Msg::Next))),
+        _ => nav = nav.push(primary("Continue", can_next.then_some(Msg::Next))),
+    }
+
+    let mut card = column![
+        row![
+            svg(LOGO.clone()).width(40).height(40),
+            column![
+                text(if number == 0 || number == 4 { String::new() } else { format!("Step {number} of 3") })
+                    .size(12)
+                    .color(c.fg_dim),
+                text(title).size(24),
+            ]
+            .spacing(2),
+        ]
+        .spacing(14)
+        .align_y(Alignment::Center),
+        body,
+    ]
+    .spacing(22)
+    .max_width(560);
+    if !s.note.is_empty() {
+        card = card.push(text(&s.note).size(13).color(c.fg_dim));
+    }
+    card = card.push(nav);
+
+    let panel = container(card).padding(32).style(move |_| container::Style {
+        background: Some(c.surface.into()),
+        border: iced::Border { radius: 16.0.into(), width: 1.0, color: Color { a: 0.10, ..c.fg } },
+        ..container::Style::default()
+    });
+    container(panel).center(Length::Fill).padding(24).into()
+}
+
+fn primary<'a>(label: &'a str, msg: Option<Msg>) -> Element<'a, Msg> {
+    button(text(label).size(14))
+        .padding([9, 20])
+        .style(|t, st| {
+            let mut s = button::primary(t, st);
+            s.border.radius = 20.0.into();
+            s
+        })
+        .on_press_maybe(msg)
+        .into()
+}
+
+fn secondary<'a>(label: &'a str, msg: Option<Msg>, c: Colors) -> Element<'a, Msg> {
+    button(text(label).size(13))
+        .padding([7, 14])
+        .style(move |_, st| {
+            let hover = matches!(st, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: Some(Color { a: if hover { 0.16 } else { 0.09 }, ..c.fg }.into()),
+                text_color: c.fg,
+                border: iced::Border { radius: 16.0.into(), ..Default::default() },
+                ..button::Style::default()
+            }
+        })
+        .on_press_maybe(msg)
+        .into()
+}
+
+fn para<'a>(s: &'a str, c: Colors) -> Element<'a, Msg> {
+    text(s).size(14).color(c.fg_dim).into()
+}
+
+/// A numbered instruction line.
+fn item<'a>(n: usize, content: Element<'a, Msg>, c: Colors) -> Element<'a, Msg> {
+    row![text(format!("{n}.")).size(14).color(c.fg_dim).width(20), content]
+        .spacing(6)
+        .align_y(Alignment::Start)
+        .into()
+}
+
+/// A checklist mark: filled accent circle when done, faint ring when not.
+fn mark<'a>(ok: bool, c: Colors) -> Element<'a, Msg> {
+    container(text(if ok { "✓" } else { "" }).size(12).color(c.on_accent))
+        .center(18)
+        .style(move |_| container::Style {
+            background: ok.then(|| c.accent.into()),
+            border: iced::Border {
+                radius: 9.0.into(),
+                width: if ok { 0.0 } else { 1.5 },
+                color: Color { a: 0.35, ..c.fg },
+            },
+            ..container::Style::default()
+        })
+        .into()
+}
+
+fn welcome<'a>(c: Colors) -> Element<'a, Msg> {
+    column![
+        para("A lightweight Spotify player for the background. It plays through Spotify Soloist, \
+              Spotify's own headless player, so the sound is the real thing.", c),
+        para("Setup takes about five minutes. You'll need:", c),
+        column![
+            item(1, text("Spotify Premium").size(14).into(), c),
+            item(2, text("A free Spotify developer app (we'll make one)").size(14).into(), c),
+            item(3, text("Spotify Soloist and its API key").size(14).into(), c),
+        ]
+        .spacing(6),
+    ]
+    .spacing(14)
+    .into()
+}
+
+fn spotify_app<'a>(s: &'a Setup, c: Colors) -> Element<'a, Msg> {
+    let id_ok = valid_client_id(&s.client_id);
+    let hint = if s.client_id.trim().is_empty() {
+        ""
+    } else if id_ok {
+        "Looks good."
+    } else {
+        "A Client ID is 32 letters and numbers."
+    };
+    column![
+        para("Spotify lets each developer app have only a few users, so everyone uses their own. It's free.", c),
+        column![
+            item(1, row![text("Open the developer dashboard and create an app").size(14), space().width(Length::Fill),
+                secondary("Open dashboard", Some(Msg::OpenUrl(DASHBOARD_URL)), c)]
+                .align_y(Alignment::Center).spacing(10).into(), c),
+            item(2, column![
+                text("Add this Redirect URI:").size(14),
+                row![
+                    container(text(REDIRECT_URI).size(13).font(iced::Font::MONOSPACE))
+                        .padding([6, 10])
+                        .style(move |_| container::Style {
+                            background: Some(Color { a: 0.07, ..c.fg }.into()),
+                            border: iced::Border { radius: 6.0.into(), ..Default::default() },
+                            ..container::Style::default()
+                        }),
+                    secondary("Copy", Some(Msg::CopyRedirect), c),
+                ].spacing(8).align_y(Alignment::Center),
+            ].spacing(6).into(), c),
+            item(3, text("Tick \"Web API\", save, and copy the app's Client ID").size(14).into(), c),
+        ]
+        .spacing(12),
+        column![
+            text_input("Client ID", &s.client_id)
+                .on_input(Msg::ClientIdInput)
+                .on_submit_maybe(id_ok.then_some(Msg::Next))
+                .padding(10)
+                .size(14),
+            text(hint).size(12).color(if id_ok { c.accent } else { c.fg_dim }),
+        ]
+        .spacing(6),
+    ]
+    .spacing(16)
+    .into()
+}
+
+fn soloist<'a>(s: &'a Setup, c: Colors, running: bool) -> Element<'a, Msg> {
+    let ch = &s.checks;
+    let busy = s.busy;
+    let line = |ok: bool, label: &'a str, extra: Option<Element<'a, Msg>>| -> Element<'a, Msg> {
+        let mut r = row![mark(ok, c), text(label).size(14)].spacing(10).align_y(Alignment::Center);
+        if let Some(e) = extra {
+            r = r.push(space().width(Length::Fill)).push(e);
+        }
+        r.into()
+    };
+
+    let mut list = column![].spacing(12);
+
+    // 1. Installed
+    list = list.push(line(
+        ch.binary.is_some(),
+        "Installed",
+        ch.binary.is_none().then(|| secondary("Download page", Some(Msg::OpenUrl(SOLOIST_DOWNLOADS_URL)), c)),
+    ));
+    if ch.binary.is_none() {
+        list = list.push(para(
+            "Download Soloist for your system and put the soloist program in ~/.local/bin \
+             (Arch: spotify-soloist-bin from the AUR), then it ticks by itself.",
+            c,
+        ));
+    }
+
+    // 2. API key
+    list = list.push(line(
+        ch.key_saved,
+        "API key saved",
+        (!ch.key_saved).then(|| secondary("How to get one", Some(Msg::OpenUrl(SOLOIST_GUIDE_URL)), c)),
+    ));
+    if !ch.key_saved && ch.binary.is_some() {
+        let can_save = !busy && !s.api_key.trim().is_empty();
+        list = list.push(
+            row![
+                text_input("Paste your Soloist API key", &s.api_key)
+                    .on_input(Msg::ApiKeyInput)
+                    .on_submit_maybe(can_save.then_some(Msg::SaveKey))
+                    .secure(true)
+                    .padding(8)
+                    .size(13),
+                secondary("Save", can_save.then_some(Msg::SaveKey), c),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
+    }
+
+    // 3. Running
+    let start_label = if ch.service_installed { "Start" } else { "Set up & start" };
+    list = list.push(line(
+        running,
+        "Running",
+        (!running).then(|| {
+            secondary(start_label, (ch.binary.is_some() && ch.key_saved && !busy).then_some(Msg::StartSoloist), c)
+        }),
+    ));
+
+    // 4. Linked to your account
+    list = list.push(line(running && ch.linked, "Linked to your Spotify account", None));
+    if running && !ch.linked {
+        list = list.push(para(
+            "Open Spotify on your phone or computer (same Wi-Fi), tap the devices button and \
+             pick \"Undercurrent\" once. This ticks by itself when it's done.",
+            c,
+        ));
+    }
+
+    column![
+        para("Soloist is Spotify's official player without a window. Undercurrent is the window; Soloist plays the sound.", c),
+        list,
+        text("Soloist builds expire after 90 days; Undercurrent will remind you to update.").size(12).color(c.fg_dim),
+    ]
+    .spacing(18)
+    .into()
+}
+
+fn sign_in<'a>(s: &'a Setup, c: Colors) -> Element<'a, Msg> {
+    column![
+        para("Last step: sign in to Spotify in your browser, so Undercurrent can show your library. \
+              It remembers you after this.", c),
+        row![
+            primary(if s.busy { "Waiting for the browser…" } else { "Sign in with Spotify" },
+                (!s.busy).then_some(Msg::SignIn)),
+        ],
+    ]
+    .spacing(18)
+    .into()
+}
+
+fn done<'a>(c: Colors) -> Element<'a, Msg> {
+    column![
+        para("Everything's connected. Your library is loading in the background.", c),
+        row![space().width(Length::Fill), primary("Start listening", Some(Msg::Finish))],
+    ]
+    .spacing(18)
+    .into()
+}
