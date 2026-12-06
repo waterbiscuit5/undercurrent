@@ -125,6 +125,8 @@ pub struct Checks {
 }
 
 pub struct Setup {
+    /// The API key was saved during this setup (wherever Soloist keeps it).
+    pub key_saved_now: bool,
     /// Unzipping a Soloist download is in progress.
     pub unpacking: bool,
     /// A download that couldn't be unzipped (don't keep retrying it).
@@ -149,6 +151,7 @@ impl Setup {
             busy: false,
             note: String::new(),
             unpacking: false,
+            key_saved_now: false,
             unpack_failed: None,
         }
     }
