@@ -68,8 +68,6 @@ pub fn sign_out() -> Result<()> {
 #[derive(Deserialize)]
 pub struct Config {
     pub client_id: String,
-    /// The Soloist program Undercurrent unzipped (newest download), if it did.
-    pub soloist_path: Option<String>,
     pub soloist_ws: Option<String>,
     /// Soloist's Spotify Connect name (default "Undercurrent").
     pub device_name: Option<String>,

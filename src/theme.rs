@@ -293,6 +293,7 @@ mod tests {
 
     #[test]
     fn kde_accent_only_on_kde() {
+        let _env = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("undercurrent-theme-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("kdeglobals"), "[Colors:Selection]\nBackgroundNormal=1,2,3\n[General]\nAccentColor=61,174,233\n").unwrap();
