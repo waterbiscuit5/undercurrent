@@ -18,7 +18,74 @@ const SOLOIST_DOWNLOADS_URL: &str =
     "https://developer.spotify.com/documentation/soloist/reference/downloads-and-updates";
 const SOLOIST_GUIDE_URL: &str = "https://developer.spotify.com/documentation/soloist/tutorials/getting-started";
 /// What the Soloist service is started with (Undercurrent's defaults).
-const SOLOIST_ARGS: &str = "--device-name Undercurrent --ws 127.0.0.1:24879 --cache-size 1024";
+/// Soloist's arguments apart from the device name.
+const SOLOIST_ARGS: &str = "--ws 127.0.0.1:24879 --cache-size 1024";
+
+/// The name this computer's Soloist shows in Spotify's device list: the
+/// `device_name` setting, else "Undercurrent (<computer name>)", so two
+/// computers running Undercurrent can be told apart.
+pub fn device_name() -> String {
+    crate::spotify::load_config()
+        .ok()
+        .and_then(|c| c.device_name)
+        .map(|n| clean_device_name(&n))
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| match computer_name() {
+            Some(host) => format!("Undercurrent ({host})"),
+            None => "Undercurrent".into(),
+        })
+}
+
+/// Device names go into a command line: no quotes or control characters.
+pub fn clean_device_name(name: &str) -> String {
+    name.chars().filter(|c| !c.is_control() && *c != '"' && *c != '\\').take(64).collect::<String>().trim().to_string()
+}
+
+fn computer_name() -> Option<String> {
+    let name = if cfg!(windows) {
+        std::env::var("COMPUTERNAME").ok().map(|n| n.to_lowercase())
+    } else if cfg!(target_os = "macos") {
+        std::process::Command::new("scutil")
+            .args(["--get", "ComputerName"])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    } else {
+        std::fs::read_to_string("/proc/sys/kernel/hostname").ok()
+    }?;
+    let name = clean_device_name(&name);
+    (!name.is_empty()).then_some(name)
+}
+
+/// The command line for the login item / service: "<bin>" --device-name "<name>" ….
+fn soloist_command(bin: &std::path::Path, name: &str) -> String {
+    format!("\"{}\" --device-name \"{name}\" {SOLOIST_ARGS}", bin.display())
+}
+
+/// If Soloist starts at login under a different name (it was renamed, or set
+/// up by an older version), set it up again with the right one and restart it.
+pub async fn sync_device_name() {
+    if !autostart_installed() || autostart_command().is_some_and(|c| c.contains(&format!("\"{}\"", device_name()))) {
+        return;
+    }
+    if let Some(bin) = find_soloist() {
+        log::info!("renaming Soloist's device to {}", device_name());
+        if let Err(e) = start_soloist(bin).await {
+            log::warn!("couldn't restart Soloist with the new name: {e}");
+        }
+    }
+}
+
+/// The command Soloist is started with at login, if it's set up to.
+fn autostart_command() -> Option<String> {
+    #[cfg(windows)]
+    {
+        use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+        RegKey::predef(HKEY_CURRENT_USER).open_subkey(RUN_KEY).ok()?.get_value("Soloist").ok()
+    }
+    #[cfg(not(windows))]
+    std::fs::read_to_string(unit_path()?).ok()?.lines().find_map(|l| l.strip_prefix("ExecStart=").map(str::to_string))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
@@ -155,7 +222,8 @@ fn start_soloist_windows(bin: &std::path::Path) -> Result<String, String> {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(RUN_KEY).map_err(|e| e.to_string())?;
-    key.set_value("Soloist", &format!("\"{}\" {SOLOIST_ARGS}", bin.display()))
+    let name = device_name();
+    key.set_value("Soloist", &soloist_command(bin, &name))
         .map_err(|e| format!("couldn't add Soloist to startup: {e}"))?;
     // Stop an old copy that's stuck, then start a fresh one.
     let _ = std::process::Command::new("taskkill")
@@ -163,6 +231,8 @@ fn start_soloist_windows(bin: &std::path::Path) -> Result<String, String> {
         .creation_flags(CREATE_NO_WINDOW)
         .status();
     std::process::Command::new(bin)
+        .arg("--device-name")
+        .arg(&name)
         .args(SOLOIST_ARGS.split_whitespace())
         .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
         .spawn()
@@ -314,17 +384,18 @@ pub async fn start_soloist(bin: PathBuf) -> Result<String, String> {
     return start_soloist_windows(&bin);
     #[allow(unreachable_code)]
     if !cfg!(target_os = "linux") {
-        return Err(format!("Start it yourself for now: {} {SOLOIST_ARGS}", bin.display()));
+        return Err(format!("Start it yourself for now: {}", soloist_command(&bin, &device_name())));
     }
     let unit = unit_path().ok_or("no config folder")?;
-    if !unit.is_file() {
-        let contents = format!(
-            "[Unit]\nDescription=Spotify Soloist (headless player for Undercurrent)\n\
-             After=network-online.target pipewire.service\n\n\
-             [Service]\nExecStart={} {SOLOIST_ARGS}\nRestart=on-failure\n\n\
-             [Install]\nWantedBy=default.target\n",
-            bin.display()
-        );
+    // (Re)write the unit when it's missing or out of date (e.g. renamed device).
+    let contents = format!(
+        "[Unit]\nDescription=Spotify Soloist (headless player for Undercurrent)\n\
+         After=network-online.target pipewire.service\n\n\
+         [Service]\nExecStart={}\nRestart=on-failure\n\n\
+         [Install]\nWantedBy=default.target\n",
+        soloist_command(&bin, &device_name())
+    );
+    if std::fs::read_to_string(&unit).ok().as_deref() != Some(contents.as_str()) {
         std::fs::create_dir_all(unit.parent().unwrap()).map_err(|e| e.to_string())?;
         std::fs::write(&unit, contents).map_err(|e| e.to_string())?;
         systemctl(&["daemon-reload"]).await?;

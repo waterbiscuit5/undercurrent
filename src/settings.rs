@@ -2,7 +2,7 @@
 
 use iced::{
     Alignment, Color, Element, Font, Length,
-    widget::{button, column, container, row, space, text},
+    widget::{button, column, container, row, space, text, text_input},
 };
 
 use crate::theme::Colors;
@@ -14,6 +14,8 @@ const LICENSE_URL: &str = "https://github.com/waterbiscuit5/undercurrent/blob/ma
 pub enum Msg {
     /// true = always Harbor, false = match the desktop (Noctalia) when possible.
     SetHarbor(bool),
+    DeviceNameInput(String),
+    SaveDeviceName,
     RunSetup,
     ClearCache,
     CacheSize(u64),
@@ -33,6 +35,9 @@ pub struct Info<'a> {
     pub cache_bytes: Option<u64>,
     /// Result of the last "Check for updates".
     pub update_note: &'a str,
+    /// This computer's name in Spotify's device list, and the edit box's text.
+    pub device_name: &'a str,
+    pub device_draft: &'a str,
 }
 
 fn bold() -> Font {
@@ -163,6 +168,26 @@ pub fn view<'a>(i: Info<'a>, c: Colors) -> Element<'a, Msg> {
                 ]
                 .spacing(4)
                 .into(),
+                c,
+            ),
+            line(
+                "Device name".into(),
+                Some("What this computer is called in Spotify's device list. Leave empty for the default".into()),
+                {
+                    let changed = i.device_draft.trim() != i.device_name;
+                    row![
+                        text_input("Undercurrent", i.device_draft)
+                            .on_input(Msg::DeviceNameInput)
+                            .on_submit_maybe(changed.then_some(Msg::SaveDeviceName))
+                            .padding(7)
+                            .size(13)
+                            .width(220),
+                        btn("Save", changed.then_some(Msg::SaveDeviceName), c),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .into()
+                },
                 c,
             ),
             line(

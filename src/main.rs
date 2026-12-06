@@ -421,6 +421,8 @@ struct App {
     /// Settings page: cover cache size (once measured), last update-check result.
     cache_bytes: Option<u64>,
     update_note: String,
+    /// Settings page: the device name as typed (saved with Save).
+    device_draft: String,
     /// First-run setup, shown instead of the player until it's done.
     setup: Option<setup::Setup>,
     /// Soloist said it isn't logged in to a Spotify account.
@@ -487,7 +489,7 @@ impl App {
         log::info!("colours from {}", theme::current().1.unwrap_or("Harbor (built-in)"));
         let mut app = Self {
             ws_url: soloist::DEFAULT_WS.to_string(),
-            device_name: "Undercurrent".to_string(),
+            device_name: setup::device_name(),
             colors: theme::current().0,
             theme_source: theme::current().1,
             history: vec![View::Home],
@@ -513,7 +515,8 @@ impl App {
     /// Start the player: show the cached library and sign in.
     fn start(&mut self, cfg: spotify::Config) -> Task<Msg> {
         self.ws_url = cfg.soloist_ws.unwrap_or_else(|| soloist::DEFAULT_WS.to_string());
-        self.device_name = cfg.device_name.unwrap_or_else(|| "Undercurrent".to_string());
+        self.device_name = setup::device_name();
+        self.device_draft = self.device_name.clone();
         self.lastfm_key = cfg.lastfm_api_key.filter(|k| !k.trim().is_empty());
         self.status = "Signing in…".into();
         let app = self;
@@ -547,7 +550,9 @@ impl App {
             },
             Msg::UpdateChecked,
         );
-        Task::batch([sign_in, covers, prune, update_check])
+        // Older setups named every computer's Soloist plain "Undercurrent".
+        let rename = Task::perform(setup::sync_device_name(), |_| Msg::Tick);
+        Task::batch([sign_in, covers, prune, update_check, rename])
     }
 
     fn subscription(&self) -> Subscription<Msg> {
@@ -1423,6 +1428,18 @@ impl App {
                 );
             }
             M::CacheSize(n) => self.cache_bytes = Some(n),
+            M::DeviceNameInput(v) => self.device_draft = v,
+            M::SaveDeviceName => {
+                let name = setup::clean_device_name(&self.device_draft);
+                if let Err(e) = setup::save_config("device_name", (!name.is_empty()).then_some(name.as_str())) {
+                    self.status = format!("Couldn't save the name: {e:#}");
+                    return Task::none();
+                }
+                self.device_name = setup::device_name();
+                self.device_draft = self.device_name.clone();
+                self.status = format!("Renamed to \"{}\". Soloist is restarting…", self.device_name);
+                return Task::perform(setup::sync_device_name(), |_| Msg::Tick);
+            }
             M::SignOut => {
                 if let Err(e) = spotify::sign_out() {
                     self.status = format!("Couldn't sign out: {e:#}");
@@ -2634,6 +2651,8 @@ impl App {
                         account: self.user_name.as_deref().filter(|_| self.api.is_some()),
                         cache_bytes: self.cache_bytes,
                         update_note: &self.update_note,
+                        device_name: &self.device_name,
+                        device_draft: &self.device_draft,
                     },
                     self.colors,
                 )
