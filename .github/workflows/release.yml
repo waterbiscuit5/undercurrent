@@ -7,23 +7,35 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch: # run by hand from the Actions tab to test the builds (no release made)
+    inputs:
+      formats:
+        description: "Which to build: any of appimage, nsis, dmg (macOS minutes cost 10x)"
+        default: "appimage,nsis,dmg"
 
 permissions:
   contents: write
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.pick.outputs.matrix }}
+    steps:
+      - id: pick
+        env:
+          FORMATS: ${{ inputs.formats || 'appimage,nsis,dmg' }}
+        run: |
+          # An older Ubuntu so the AppImage runs on older distros too (glibc is
+          # backwards-compatible only); macos-latest is Apple Silicon, like Soloist.
+          all='[{"os":"ubuntu-22.04","format":"appimage"},{"os":"windows-latest","format":"nsis"},{"os":"macos-latest","format":"dmg"}]'
+          picked=$(echo "$all" | jq -c --arg f "$FORMATS" '[.[] | select(.format as $x | $f | split(",") | map(gsub(" ";"")) | index($x))]')
+          echo "matrix={\"include\":$picked}" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: plan
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          # An older Ubuntu so the AppImage runs on older distros too (glibc is backwards-compatible only).
-          - os: ubuntu-22.04
-            format: appimage
-          - os: windows-latest
-            format: nsis
-          - os: macos-latest # Apple Silicon, like Soloist
-            format: dmg
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
