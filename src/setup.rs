@@ -112,10 +112,54 @@ pub fn save_config(key: &str, value: Option<&str>) -> Result<()> {
 
 /// Soloist's data folder (where it keeps its API key and login).
 fn soloist_data() -> Option<PathBuf> {
-    std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(dirs::data_dir)
-        .map(|d| d.join("soloist"))
+    let candidates = [
+        std::env::var_os("XDG_DATA_HOME").map(PathBuf::from),
+        dirs::data_dir(),
+        dirs::data_local_dir(), // Windows keeps some apps' data in Local, not Roaming
+    ];
+    let found: Vec<PathBuf> = candidates.into_iter().flatten().map(|d| d.join("soloist")).collect();
+    found.iter().find(|d| d.is_dir()).cloned().or_else(|| found.into_iter().next())
+}
+
+/// Does Soloist start by itself at login (systemd unit / Windows Run key)?
+fn autostart_installed() -> bool {
+    #[cfg(windows)]
+    {
+        use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+        RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey(RUN_KEY)
+            .and_then(|k| k.get_value::<String, _>("Soloist"))
+            .is_ok()
+    }
+    #[cfg(not(windows))]
+    unit_path().is_some_and(|p| p.is_file())
+}
+
+#[cfg(windows)]
+const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+
+/// Windows: start Soloist in the background (no console window), and add it to
+/// the login items so it starts with Windows from now on.
+#[cfg(windows)]
+fn start_soloist_windows(bin: &std::path::Path) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(RUN_KEY).map_err(|e| e.to_string())?;
+    key.set_value("Soloist", &format!("\"{}\" {SOLOIST_ARGS}", bin.display()))
+        .map_err(|e| format!("couldn't add Soloist to startup: {e}"))?;
+    // Stop an old copy that's stuck, then start a fresh one.
+    let _ = std::process::Command::new("taskkill")
+        .args(["/IM", "soloist.exe", "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+    std::process::Command::new(bin)
+        .args(SOLOIST_ARGS.split_whitespace())
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .spawn()
+        .map_err(|e| format!("couldn't start {}: {e}", bin.display()))?;
+    Ok("Soloist is starting…".into())
 }
 
 fn unit_path() -> Option<PathBuf> {
@@ -133,6 +177,22 @@ fn find_soloist() -> Option<PathBuf> {
         dirs.push(home.join("soloist"));
     }
     dirs.push("/opt/soloist".into());
+    // Windows: the usual places for a program you unzipped yourself.
+    if cfg!(windows) {
+        if let Some(local) = dirs::data_local_dir() {
+            dirs.push(local.join("Programs\\Soloist"));
+            dirs.push(local.join("Soloist"));
+        }
+        if let Some(dl) = dirs::download_dir() {
+            dirs.push(dl.clone());
+            // An unzipped download: Downloads\soloist-…\soloist.exe
+            if let Ok(rd) = std::fs::read_dir(&dl) {
+                dirs.extend(rd.flatten().map(|e| e.path()).filter(|p| {
+                    p.is_dir() && p.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().contains("soloist"))
+                }));
+            }
+        }
+    }
     dirs.into_iter().map(|d| d.join(exe)).find(|p| p.is_file())
 }
 
@@ -146,7 +206,7 @@ pub fn check() -> Checks {
     Checks {
         binary: find_soloist(),
         key_saved: data.as_ref().is_some_and(|d| d.join("credentials/api_key").is_file()),
-        service_installed: unit_path().is_some_and(|p| p.is_file()),
+        service_installed: autostart_installed(),
         // Soloist makes a folder per Spotify user once it's been picked in the Spotify app.
         linked: data
             .as_ref()
@@ -197,6 +257,9 @@ async fn systemctl(args: &[&str]) -> Result<(), String> {
 /// Run Soloist in the background as a systemd user service (Linux): write the
 /// unit if there isn't one, then enable and start it.
 pub async fn start_soloist(bin: PathBuf) -> Result<String, String> {
+    #[cfg(windows)]
+    return start_soloist_windows(&bin);
+    #[allow(unreachable_code)]
     if !cfg!(target_os = "linux") {
         return Err(format!("Start it yourself for now: {} {SOLOIST_ARGS}", bin.display()));
     }
@@ -442,8 +505,13 @@ fn soloist<'a>(s: &'a Setup, c: Colors, running: bool) -> Element<'a, Msg> {
     ));
     if ch.binary.is_none() {
         list = list.push(para(
-            "Download Soloist for your system and put the soloist program in ~/.local/bin \
-             (Arch: spotify-soloist-bin from the AUR), then it ticks by itself.",
+            if cfg!(windows) {
+                "Download Soloist for Windows and unzip it into your Downloads folder \
+                 (or %LOCALAPPDATA%\\Programs\\Soloist), then it ticks by itself."
+            } else {
+                "Download Soloist for your system and put the soloist program in ~/.local/bin \
+                 (Arch: spotify-soloist-bin from the AUR), then it ticks by itself."
+            },
             c,
         ));
     }
