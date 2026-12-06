@@ -144,7 +144,9 @@ First release (user aims for 2026-12-05 evening): Linux, build from source. Chec
   - [ ] Setup's "start Soloist" uses systemd (Linux only); Windows/macOS need their own way to run it
   - [ ] Media keys on Windows and macOS: MPRIS is Linux-only. Windows needs SMTC, macOS
     MPNowPlayingInfoCenter (the souvlaki crate covers all three, so it could replace mpris.rs everywhere)
-  - [ ] Built-in default theme: colours come from noctalia.css, which only exists on this machine.
+  - [x] Built-in default theme = Harbor palette (navy #06131d, blue #42a8ff; 2026-12-05). Noctalia still wins
+    when its css exists; UNDERCURRENT_THEME=harbor forces the built-in one. Was:
+    colours come from noctalia.css, which only exists on this machine.
     Everyone else needs a default theme (maybe follow the system's dark/light setting); keep reading
     noctalia.css when it's there
   - Soloist runs as a systemd user service here; elsewhere Undercurrent must start/stop it itself

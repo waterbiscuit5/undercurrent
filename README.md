@@ -124,9 +124,9 @@ remembers you.
 - Spotify rate-limits developer apps (limits unpublished). Undercurrent caches
   what it can and backs off when asked, but restarting it dozens of times in a
   row can still get some features blocked for a few hours.
-- Colours follow your desktop theme if you use
-  [Noctalia](https://github.com/noctalia-dev/noctalia); otherwise a
-  built-in dark theme.
+- Out of the box it uses a deep navy and blue theme. On the
+  [Noctalia](https://github.com/noctalia-dev/noctalia) desktop it follows your
+  wallpaper's colours instead.
 
 ## Roadmap
 

@@ -3,7 +3,9 @@
 //! Noctalia generates a palette from the wallpaper and writes it, among other
 //! places, to ~/.config/gtk-4.0/noctalia.css as `@define-color name #rrggbb;`.
 //! We read that file and re-read it when it changes, so Undercurrent follows
-//! wallpaper changes live. Without it we fall back to a built-in dark theme.
+//! wallpaper changes live. Without it (everyone not on Noctalia) we use the
+//! built-in Harbor theme: the deep navy and Harbor blue shared by the icon and
+//! the rest of the Harbor family. UNDERCURRENT_THEME=harbor forces it.
 
 use std::{path::PathBuf, time::SystemTime};
 
@@ -26,7 +28,7 @@ pub struct Colors {
 impl Colors {
     pub fn theme(&self) -> Theme {
         Theme::custom(
-            "Noctalia",
+            "Undercurrent",
             Palette {
                 background: self.bg,
                 text: self.fg,
@@ -40,17 +42,17 @@ impl Colors {
 }
 
 impl Default for Colors {
-    /// Fallback: Tokyo Night's colours, what Undercurrent used before theming.
+    /// The built-in Harbor theme (colours from Harbor's own stylesheet).
     fn default() -> Self {
-        let p = Theme::TokyoNight.palette();
+        let rgb = |n: u32| Color::from_rgb8((n >> 16) as u8, (n >> 8) as u8, n as u8);
         Self {
-            bg: p.background,
-            fg: p.text,
-            fg_dim: mix(p.text, p.background, 0.4),
-            accent: p.primary,
-            on_accent: p.background,
-            surface: mix(p.background, p.text, 0.06),
-            danger: p.danger,
+            bg: rgb(0x06131d),       // deep navy
+            fg: rgb(0xe7eef7),
+            fg_dim: rgb(0x9aafc1),
+            accent: rgb(0x42a8ff),   // Harbor blue
+            on_accent: rgb(0x06131d),
+            surface: rgb(0x0c1e2a),  // panels
+            danger: rgb(0xff7a7a),
         }
     }
 }
@@ -64,8 +66,12 @@ pub fn modified() -> Option<SystemTime> {
     std::fs::metadata(css_path()?).ok()?.modified().ok()
 }
 
-/// Read Noctalia's colours, or `None` if the file is missing or incomplete.
+/// Read Noctalia's colours, or `None` if the file is missing or incomplete
+/// (or the Harbor theme is forced).
 pub fn load() -> Option<Colors> {
+    if std::env::var("UNDERCURRENT_THEME").is_ok_and(|t| t.eq_ignore_ascii_case("harbor")) {
+        return None;
+    }
     let css = std::fs::read_to_string(css_path()?).ok()?;
     let get = |name: &str| -> Option<Color> {
         css.lines().find_map(|line| {
