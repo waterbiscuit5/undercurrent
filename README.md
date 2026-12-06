@@ -2,9 +2,9 @@
 
 # Undercurrent
 
-A lightweight Spotify desktop client written in Rust. Music for the background:
-it starts instantly, stays out of the way, and doesn't eat your RAM like the
-official Electron app.
+A lightweight, native desktop player for Spotify, written in Rust. Music for
+the background: it starts instantly, stays out of the way, and takes its colours
+from your desktop.
 
 <!-- TODO: screenshot -->
 
@@ -99,6 +99,20 @@ with `--setup`.
   row can still get some features blocked for a few hours.
 - On the [Noctalia](https://github.com/noctalia-dev/noctalia) desktop it follows
   your wallpaper's colours.
+
+## Privacy
+
+Undercurrent has no servers of its own and collects nothing. It only talks to:
+
+- **Spotify**, to sign you in, load your library and covers, and play music
+  (through Soloist, running on your own computer)
+- **GitHub**, to check for a newer version of Undercurrent
+- **Last.fm**, only if you add your own Last.fm API key
+
+Your sign-in token, settings and a cache of your library and covers stay on
+your computer. **Sign out** in Settings removes the token; you can also remove
+Undercurrent's access at any time from your
+[Spotify account's apps page](https://www.spotify.com/account/apps/).
 
 ## Build from source
 
