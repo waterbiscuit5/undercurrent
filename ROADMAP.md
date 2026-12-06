@@ -115,7 +115,14 @@ First release (user aims for 2026-12-05 evening): Linux, build from source. Chec
 - Release formats (decided 2026-12-05):
   - [ ] Windows: .exe installer (NSIS; per-user install, no admin). MSI considered and skipped (it's for IT/enterprise rollout)
   - [ ] macOS: .dmg (Apple Silicon only, matching Soloist)
-  - [ ] Linux: AppImage, AUR package, Flatpak (Flathub)
+  - [ ] Linux: AppImage (builds and runs locally, 2026-12-05), AUR package (packaging/aur/PKGBUILD; publish
+    after the first tag, with real sha256sums), Flatpak (Flathub; not started: needs a manifest with vendored
+    crates via flatpak-cargo-generator, and Flathub review)
+  - [ ] .github/workflows/release.yml: builds AppImage (Ubuntu 22.04), .exe (NSIS) and .dmg on a `v*` tag and
+    makes a DRAFT release. Not run yet (repo not on GitHub). Windows/macOS haven't been compiled anywhere yet,
+    so expect fixes on the first run (run it by hand from the Actions tab first)
+  - Gotcha: cargo-packager saves its AppImage helpers as mode 764; appimagetool refuses them. The workflow
+    chmods and retries
   - Tooling idea: cargo-packager builds exe (NSIS), dmg and AppImage from one config; AUR = PKGBUILD,
     Flatpak = manifest. GitHub Actions builds and attaches them to each tagged release
 - [ ] In-app update check: look for a newer GitHub release on startup, "Update available" button
@@ -129,8 +136,9 @@ First release (user aims for 2026-12-05 evening): Linux, build from source. Chec
   developer account is $99/yr if that ever matters
 - Packages: Flatpak AND native apps for Windows, macOS (Apple Silicon only, matching Soloist) and Linux
   (user, 2026-12-05). Cross-platform gaps to fill:
-  - [ ] Make it compile on Windows/macOS at all: mpris-server (D-Bus) and libc are Linux-only, so gate
-    them with cfg(target_os = "linux"); setup's Soloist start uses systemd (Linux only)
+  - [x] Make it compile on Windows/macOS: mpris-server gated to Linux (stub subscription elsewhere), libc
+    replaced by chrono, token file chmod is unix-only (2026-12-05; untested until CI runs)
+  - [ ] Setup's "start Soloist" uses systemd (Linux only); Windows/macOS need their own way to run it
   - [ ] Media keys on Windows and macOS: MPRIS is Linux-only. Windows needs SMTC, macOS
     MPNowPlayingInfoCenter (the souvlaki crate covers all three, so it could replace mpris.rs everywhere)
   - [ ] Built-in default theme: colours come from noctalia.css, which only exists on this machine.
