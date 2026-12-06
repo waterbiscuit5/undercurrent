@@ -10,7 +10,10 @@
 
 use std::time::Duration;
 
-use iced::{Subscription, futures::SinkExt};
+use iced::Subscription;
+#[cfg(target_os = "linux")]
+use iced::futures::SinkExt;
+#[cfg(target_os = "linux")]
 use mpris_server::{LoopStatus, Metadata, PlaybackStatus, Player, Time, TrackId};
 use tokio::sync::mpsc;
 
@@ -70,6 +73,7 @@ pub enum Event {
 
 /// Sends updates to the MPRIS player thread.
 #[derive(Debug, Clone)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub struct Handle(mpsc::UnboundedSender<Update>);
 
 impl Handle {
@@ -78,6 +82,14 @@ impl Handle {
     }
 }
 
+/// MPRIS is Linux-only (D-Bus). Windows and macOS get their own media-key
+/// integration later; until then there's nothing to subscribe to.
+#[cfg(not(target_os = "linux"))]
+pub fn subscription() -> Subscription<Event> {
+    Subscription::none()
+}
+
+#[cfg(target_os = "linux")]
 pub fn subscription() -> Subscription<Event> {
     Subscription::run(|| {
         iced::stream::channel(32, async |mut out: iced::futures::channel::mpsc::Sender<Event>| {
@@ -115,6 +127,7 @@ pub fn subscription() -> Subscription<Event> {
     })
 }
 
+#[cfg(target_os = "linux")]
 async fn serve(
     mut updates: mpsc::UnboundedReceiver<Update>,
     cmds: mpsc::UnboundedSender<Command>,
@@ -201,6 +214,7 @@ async fn serve(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 async fn apply(player: &Player, old: &State, new: &State) -> mpris_server::zbus::Result<()> {
     let track_changed = old.uri != new.uri
         || old.title != new.title
@@ -254,6 +268,7 @@ async fn apply(player: &Player, old: &State, new: &State) -> mpris_server::zbus:
 }
 
 /// MPRIS track IDs are D-Bus object paths: spotify:track:ID -> /org/undercurrent/track/ID.
+#[cfg(target_os = "linux")]
 fn track_id(uri: &str) -> TrackId {
     let id: String = uri
         .rsplit(':')
