@@ -8,6 +8,7 @@ mod cache;
 mod lastfm;
 mod mpris;
 mod soloist;
+mod setup;
 mod spotify;
 mod theme;
 mod tint;
@@ -147,6 +148,8 @@ enum Msg {
     AddToPlaylist(String),
     AddedToPlaylist(String, Track, Result<(), String>),
     UserId(Result<String, String>),
+    /// The first-run setup screen.
+    Setup(setup::Msg),
     /// Clicked a track: play it and carry on through its list.
     PlayTrack(Source, usize),
     /// Web API couldn't start it in context; fall back to just this track.
@@ -372,6 +375,10 @@ struct App {
     liked: HashSet<String>,
     /// Your Spotify user id (which playlists you can add to).
     user_id: Option<String>,
+    /// First-run setup, shown instead of the player until it's done.
+    setup: Option<setup::Setup>,
+    /// Soloist said it isn't logged in to a Spotify account.
+    soloist_unlinked: bool,
     now: NowPlaying,
     cover: Option<(String, image::Handle)>,
     /// Upcoming songs (from Soloist's queue_changed).
@@ -411,30 +418,39 @@ struct App {
 
 impl App {
     fn boot() -> (Self, Task<Msg>) {
-        let cfg = match spotify::load_config() {
-            Ok(c) => c,
-            Err(e) => {
-                return (
-                    Self {
-                        status: format!("{e:#}"),
-                        ..Self::default()
-                    },
-                    Task::none(),
-                );
-            }
-        };
+        let force_setup = std::env::args().any(|a| a == "--setup");
         let mut app = Self {
-            ws_url: cfg
-                .soloist_ws
-                .unwrap_or_else(|| soloist::DEFAULT_WS.to_string()),
-            device_name: cfg.device_name.unwrap_or_else(|| "Undercurrent".to_string()),
-            lastfm_key: cfg.lastfm_api_key.filter(|k| !k.trim().is_empty()),
-            status: "Signing in…".into(),
+            ws_url: soloist::DEFAULT_WS.to_string(),
+            device_name: "Undercurrent".to_string(),
             colors: theme::load().unwrap_or_default(),
             theme_modified: theme::modified(),
             history: vec![View::Home],
             ..Self::default()
         };
+        match spotify::load_config() {
+            Ok(cfg) if !force_setup && !cfg.client_id.trim().is_empty() => {
+                let task = app.start(cfg);
+                (app, task)
+            }
+            cfg => {
+                // No config yet (or --setup): walk through setup first.
+                let cfg = cfg.ok();
+                if let Some(ws) = cfg.as_ref().and_then(|c| c.soloist_ws.clone()) {
+                    app.ws_url = ws;
+                }
+                app.setup = Some(setup::Setup::new(cfg.map(|c| c.client_id).unwrap_or_default()));
+                (app, Task::none())
+            }
+        }
+    }
+
+    /// Start the player: show the cached library and sign in.
+    fn start(&mut self, cfg: spotify::Config) -> Task<Msg> {
+        self.ws_url = cfg.soloist_ws.unwrap_or_else(|| soloist::DEFAULT_WS.to_string());
+        self.device_name = cfg.device_name.unwrap_or_else(|| "Undercurrent".to_string());
+        self.lastfm_key = cfg.lastfm_api_key.filter(|k| !k.trim().is_empty());
+        self.status = "Signing in…".into();
+        let app = self;
         // Show the last known library straight away; it refreshes after sign-in.
         if let Some(lib) = cache::load() {
             app.set_playlists(lib.playlists);
@@ -457,7 +473,7 @@ impl App {
         app.client_id = cfg.client_id.clone();
         let sign_in = sign_in_task(cfg.client_id, Duration::ZERO);
         let prune = Task::perform(prune_image_cache(), |_| Msg::Animate);
-        (app, Task::batch([sign_in, covers, prune]))
+        Task::batch([sign_in, covers, prune])
     }
 
     fn subscription(&self) -> Subscription<Msg> {
@@ -470,6 +486,10 @@ impl App {
             // Records cursor position and window size without producing messages.
             iced::event::listen_with(track_pointer),
         ];
+        // Setup's Soloist checklist ticks itself as things get done.
+        if self.setup.as_ref().is_some_and(|s| s.step == setup::Step::Soloist) {
+            subs.push(iced::time::every(Duration::from_secs(2)).map(|_| Msg::Setup(setup::Msg::Recheck)));
+        }
         if now_ms().saturating_sub(self.tint_since) < TINT_FADE_MS {
             subs.push(iced::time::every(Duration::from_millis(16)).map(|_| Msg::Animate));
         }
@@ -606,6 +626,11 @@ impl App {
     fn handle(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::SignedIn(Ok(api)) => {
+                if let Some(s) = &mut self.setup {
+                    s.busy = false;
+                    s.note.clear();
+                    s.step = setup::Step::Done;
+                }
                 self.api = Some(api.clone());
                 self.status = "Loading your library…".into();
                 let albums_api = api.clone();
@@ -633,7 +658,14 @@ impl App {
                 self.status = "Waiting for internet…".into();
                 return sign_in_task(self.client_id.clone(), Duration::from_secs(5));
             }
-            Msg::SignedIn(Err(e)) => self.status = format!("Sign-in failed: {e}"),
+            Msg::SignedIn(Err(e)) => {
+                if let Some(s) = &mut self.setup {
+                    s.busy = false;
+                    s.note = format!("Sign-in didn't work: {e}. Check the Client ID and the Redirect URI, then try again.");
+                }
+                self.status = format!("Sign-in failed: {e}");
+            }
+            Msg::Setup(m) => return self.on_setup(m),
             Msg::PlaylistsLoaded(Ok(p)) => {
                 self.set_playlists(p);
                 self.status.clear();
@@ -1038,7 +1070,9 @@ impl App {
                     Some("error") => {
                         self.status = format!("Soloist: {}", v["message"].as_str().unwrap_or("error"));
                     }
+                    Some("auth_state") if v["logged_in"] == true => self.soloist_unlinked = false,
                     Some("auth_state") if v["logged_in"] == false => {
+                        self.soloist_unlinked = true;
                         self.status =
                             "Soloist isn't logged in; pick \"Undercurrent\" once from the Spotify app".into();
                     }
@@ -1183,6 +1217,96 @@ impl App {
     }
 
     /// Take new home entries; their playlists become known (for page titles).
+    fn on_setup(&mut self, m: setup::Msg) -> Task<Msg> {
+        use setup::{Msg as M, Step};
+        let unlinked = self.soloist_unlinked;
+        let Some(s) = &mut self.setup else { return Task::none() };
+        let recheck = |s: &mut setup::Setup| {
+            s.checks = setup::check();
+            s.checks.linked &= !unlinked;
+        };
+        match m {
+            M::Next => match s.step {
+                Step::Welcome => s.step = Step::SpotifyApp,
+                Step::SpotifyApp => match setup::save_client_id(&s.client_id) {
+                    Ok(()) => {
+                        s.note.clear();
+                        recheck(s);
+                        s.step = Step::Soloist;
+                    }
+                    Err(e) => s.note = format!("Couldn't save the config: {e:#}"),
+                },
+                Step::Soloist => {
+                    s.note.clear();
+                    s.step = Step::SignIn;
+                }
+                Step::SignIn | Step::Done => {}
+            },
+            M::Back => {
+                s.note.clear();
+                s.step = match s.step {
+                    Step::SpotifyApp => Step::Welcome,
+                    Step::Soloist => Step::SpotifyApp,
+                    Step::SignIn => Step::Soloist,
+                    other => other,
+                };
+            }
+            M::ClientIdInput(v) => s.client_id = v.trim().to_string(),
+            M::OpenUrl(url) => setup::open_url(url),
+            M::CopyRedirect => {
+                s.note = "Redirect URI copied.".into();
+                return iced::clipboard::write(setup::REDIRECT_URI.to_string());
+            }
+            M::ApiKeyInput(v) => s.api_key = v,
+            M::SaveKey => {
+                let Some(bin) = s.checks.binary.clone() else { return Task::none() };
+                s.busy = true;
+                s.note = "Saving the key…".into();
+                let key = s.api_key.clone();
+                return Task::perform(setup::save_api_key(bin, key), |r| Msg::Setup(M::KeySaved(r)));
+            }
+            M::KeySaved(r) => {
+                s.busy = false;
+                match r {
+                    Ok(()) => {
+                        s.api_key.clear();
+                        s.note = "Key saved.".into();
+                    }
+                    Err(e) => s.note = e,
+                }
+                recheck(s);
+            }
+            M::StartSoloist => {
+                let Some(bin) = s.checks.binary.clone() else { return Task::none() };
+                s.busy = true;
+                s.note = "Starting Soloist…".into();
+                return Task::perform(setup::start_soloist(bin), |r| Msg::Setup(M::SoloistStarted(r)));
+            }
+            M::SoloistStarted(r) => {
+                s.busy = false;
+                s.note = match r {
+                    Ok(m) => m,
+                    Err(e) => format!("Couldn't start Soloist: {e}"),
+                };
+                recheck(s);
+            }
+            M::Recheck => recheck(s),
+            M::SignIn => {
+                s.busy = true;
+                s.note.clear();
+                match spotify::load_config() {
+                    Ok(cfg) => return self.start(cfg),
+                    Err(e) => {
+                        s.busy = false;
+                        s.note = format!("{e:#}");
+                    }
+                }
+            }
+            M::Finish => self.setup = None,
+        }
+        Task::none()
+    }
+
     /// Like or unlike a song: the ♥ changes at once, and changes back if
     /// Spotify refuses.
     fn toggle_like(&mut self, t: Track) -> Task<Msg> {
@@ -1643,6 +1767,9 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Msg> {
+        if let Some(s) = &self.setup {
+            return setup::view(s, self.colors, self.remote.is_some()).map(Msg::Setup);
+        }
         // The sidebar and now-playing panel run the full height of the window;
         // the top bar (home + search) sits over the middle column only.
         let mut middle = column![self.top_bar(), self.page()].height(Length::Fill);
