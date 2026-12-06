@@ -174,8 +174,18 @@ pub async fn apply(kind: Install, release: Release) -> Result<Applied> {
 }
 
 /// Start the (updated) AppImage again.
+///
+/// If this copy runs inside a systemd unit (some launchers do that), the new
+/// one must start in its own unit: when we quit, systemd stops everything left
+/// in ours, the new copy included. Without systemd, a plain launch is fine.
 pub fn restart(kind: &Install) {
-    if let Install::AppImage(path) = kind {
+    let Install::AppImage(path) = kind else { return };
+    let via_systemd = std::process::Command::new("systemd-run")
+        .args(["--user", "--quiet", "--collect"])
+        .arg(path)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !via_systemd {
         let _ = std::process::Command::new(path).spawn();
     }
 }

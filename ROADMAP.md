@@ -125,8 +125,11 @@ First release (user aims for 2026-12-05 evening): Linux, build from source. Chec
     chmods and retries
   - Tooling idea: cargo-packager builds exe (NSIS), dmg and AppImage from one config; AUR = PKGBUILD,
     Flatpak = manifest. GitHub Actions builds and attaches them to each tagged release
-- [ ] In-app update check: look for a newer GitHub release on startup, "Update available" button
-  (AUR/Flathub update through the system instead)
+- [x] In-app update check (src/update.rs, 2026-12-05): asks GitHub's releases/latest 5 s after start; top-bar
+  "Update to X" button. AppImage downloads + swaps itself, then "Restart to update" (restart goes through
+  systemd-run so a launcher's unit doesn't take the new copy down with it). Windows opens the new installer,
+  macOS the new .dmg; AUR/Flatpak/source builds just point to the release. Tested end to end with a fake
+  release (UNDERCURRENT_UPDATE_URL env var points it elsewhere). No signature check: HTTPS from GitHub only
 - [ ] Soloist expiry: read the build date (`soloist --version`), warn ~2 weeks before the 90 days, link/download the new build
 - [ ] Settings page: rerun setup, device name, cache size, About + version
 - [ ] Friendly errors with fix buttons (e.g. "Soloist isn't running [Start it]") instead of raw status text
