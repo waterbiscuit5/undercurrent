@@ -7,7 +7,23 @@
 //! built-in Harbor theme: the deep navy and Harbor blue shared by the icon and
 //! the rest of the Harbor family. UNDERCURRENT_THEME=harbor forces it.
 
-use std::{path::PathBuf, time::SystemTime};
+use std::{
+    path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
+    time::SystemTime,
+};
+
+/// Use the built-in Harbor theme even when desktop colours exist
+/// (config `theme = "harbor"`, or UNDERCURRENT_THEME=harbor).
+static FORCE_HARBOR: AtomicBool = AtomicBool::new(false);
+
+pub fn set_force_harbor(on: bool) {
+    FORCE_HARBOR.store(on, Ordering::Relaxed);
+}
+
+pub fn force_harbor() -> bool {
+    FORCE_HARBOR.load(Ordering::Relaxed)
+}
 
 use iced::{Color, Theme, theme::Palette};
 
@@ -69,7 +85,9 @@ pub fn modified() -> Option<SystemTime> {
 /// Read Noctalia's colours, or `None` if the file is missing or incomplete
 /// (or the Harbor theme is forced).
 pub fn load() -> Option<Colors> {
-    if std::env::var("UNDERCURRENT_THEME").is_ok_and(|t| t.eq_ignore_ascii_case("harbor")) {
+    if FORCE_HARBOR.load(Ordering::Relaxed)
+        || std::env::var("UNDERCURRENT_THEME").is_ok_and(|t| t.eq_ignore_ascii_case("harbor"))
+    {
         return None;
     }
     let css = std::fs::read_to_string(css_path()?).ok()?;

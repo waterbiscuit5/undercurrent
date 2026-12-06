@@ -91,12 +91,20 @@ fn config_path() -> Result<PathBuf> {
 
 /// Save the Client ID into config.toml, keeping any other settings already there.
 pub fn save_client_id(id: &str) -> Result<()> {
+    save_config("client_id", Some(id.trim()))
+}
+
+/// Set (or with `None`, remove) one setting in config.toml, keeping the rest.
+pub fn save_config(key: &str, value: Option<&str>) -> Result<()> {
     let path = config_path()?;
     let mut table: toml::Table = std::fs::read_to_string(&path)
         .ok()
         .and_then(|t| t.parse().ok())
         .unwrap_or_default();
-    table.insert("client_id".into(), toml::Value::String(id.trim().to_string()));
+    match value {
+        Some(v) => table.insert(key.into(), toml::Value::String(v.to_string())),
+        None => table.remove(key),
+    };
     std::fs::create_dir_all(path.parent().unwrap())?;
     std::fs::write(&path, toml::to_string(&table)?)?;
     Ok(())
@@ -126,6 +134,11 @@ fn find_soloist() -> Option<PathBuf> {
     }
     dirs.push("/opt/soloist".into());
     dirs.into_iter().map(|d| d.join(exe)).find(|p| p.is_file())
+}
+
+/// Has Soloist been linked to a Spotify account?
+pub fn soloist_linked() -> bool {
+    check().linked
 }
 
 pub fn check() -> Checks {
