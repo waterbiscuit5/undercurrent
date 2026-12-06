@@ -12,6 +12,7 @@ mod setup;
 mod spotify;
 mod theme;
 mod tint;
+mod update;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -150,6 +151,12 @@ enum Msg {
     UserId(Result<String, String>),
     /// The first-run setup screen.
     Setup(setup::Msg),
+    /// GitHub answered "is there a newer version?".
+    UpdateChecked(Result<Option<update::Release>, String>),
+    /// The "Update" button in the top bar.
+    UpdateClicked,
+    UpdateApplied(Result<update::Applied, String>),
+    UpdateRestart,
     /// Clicked a track: play it and carry on through its list.
     PlayTrack(Source, usize),
     /// Web API couldn't start it in context; fall back to just this track.
@@ -337,6 +344,19 @@ fn fmt_time(ms: u64) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
+/// Where an update is up to (the top bar's update button follows this).
+#[derive(Debug, Clone, Default, PartialEq)]
+enum UpdateState {
+    #[default]
+    Available,
+    Downloading,
+    /// AppImage swapped in; restart to use it.
+    Restart,
+    /// Installer/disk image opened.
+    Opened,
+    Failed,
+}
+
 #[derive(Default)]
 struct App {
     api: Option<Api>,
@@ -379,6 +399,9 @@ struct App {
     setup: Option<setup::Setup>,
     /// Soloist said it isn't logged in to a Spotify account.
     soloist_unlinked: bool,
+    /// A newer release, if there is one, and how far installing it has got.
+    update: Option<update::Release>,
+    update_state: UpdateState,
     now: NowPlaying,
     cover: Option<(String, image::Handle)>,
     /// Upcoming songs (from Soloist's queue_changed).
@@ -473,7 +496,15 @@ impl App {
         app.client_id = cfg.client_id.clone();
         let sign_in = sign_in_task(cfg.client_id, Duration::ZERO);
         let prune = Task::perform(prune_image_cache(), |_| Msg::Animate);
-        Task::batch([sign_in, covers, prune])
+        // A few seconds in, quietly ask GitHub whether there's a newer version.
+        let update_check = Task::perform(
+            async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                update::check(update::install_kind()).await.map_err(|e| format!("{e:#}"))
+            },
+            Msg::UpdateChecked,
+        );
+        Task::batch([sign_in, covers, prune, update_check])
     }
 
     fn subscription(&self) -> Subscription<Msg> {
@@ -666,6 +697,48 @@ impl App {
                 self.status = format!("Sign-in failed: {e}");
             }
             Msg::Setup(m) => return self.on_setup(m),
+            Msg::UpdateChecked(Ok(release)) => {
+                if let Some(r) = &release {
+                    log::info!("update available: {} -> {}", update::CURRENT, r.version);
+                }
+                self.update = release;
+                self.update_state = UpdateState::Available;
+            }
+            Msg::UpdateChecked(Err(e)) => log::warn!("update check: {e}"),
+            Msg::UpdateClicked => {
+                let Some(r) = self.update.clone() else { return Task::none() };
+                let kind = update::install_kind();
+                // Package-manager and source installs update themselves: show what's new.
+                if r.asset.is_none() || matches!(kind, update::Install::PackageManager | update::Install::Source) {
+                    self.status = match kind {
+                        update::Install::PackageManager => {
+                            format!("Undercurrent {} is out: update it with your package manager", r.version)
+                        }
+                        update::Install::Source => format!("Undercurrent {} is out: git pull and rebuild", r.version),
+                        _ => format!("Undercurrent {} is out", r.version),
+                    };
+                    setup::open_url(&r.page);
+                    return Task::none();
+                }
+                self.update_state = UpdateState::Downloading;
+                return Task::perform(
+                    async move { update::apply(kind, r).await.map_err(|e| format!("{e:#}")) },
+                    Msg::UpdateApplied,
+                );
+            }
+            Msg::UpdateApplied(Ok(update::Applied::RestartNeeded)) => self.update_state = UpdateState::Restart,
+            Msg::UpdateApplied(Ok(update::Applied::Opened)) => {
+                self.update_state = UpdateState::Opened;
+                self.status = "The new version's installer is open; quit Undercurrent once it asks".into();
+            }
+            Msg::UpdateApplied(Err(e)) => {
+                self.update_state = UpdateState::Failed;
+                self.status = format!("Update failed: {e}");
+            }
+            Msg::UpdateRestart => {
+                update::restart(&update::install_kind());
+                return iced::exit();
+            }
             Msg::PlaylistsLoaded(Ok(p)) => {
                 self.set_playlists(p);
                 self.status.clear();
@@ -1998,11 +2071,46 @@ impl App {
                 ..button::Style::default()
             })
             .on_press(Msg::Navigate(View::Home));
+        // Home + search in the middle; the update button (when there is one) on the
+        // right, with an equal space on the left so the middle stays centred.
+        let middle = row![home, pill].spacing(8).align_y(Alignment::Center);
+        let update_btn: Element<'_, Msg> = match self.update_button() {
+            Some(b) => container(b).align_right(Length::Fill).into(),
+            None => space().width(Length::Fill).into(),
+        };
         container(
-            container(row![home, pill].spacing(8).align_y(Alignment::Center)).center_x(Length::Fill),
+            row![space().width(Length::Fill), middle, update_btn].align_y(Alignment::Center),
         )
         .padding([10, 16])
         .into()
+    }
+
+    /// The top bar's update pill: what it says follows the update's progress.
+    fn update_button(&self) -> Option<Element<'_, Msg>> {
+        let r = self.update.as_ref()?;
+        let c = self.colors;
+        let (label, msg) = match self.update_state {
+            UpdateState::Available => (format!("Update to {}", r.version), Some(Msg::UpdateClicked)),
+            UpdateState::Downloading => (format!("Downloading {}…", r.version), None),
+            UpdateState::Restart => ("Restart to update".to_string(), Some(Msg::UpdateRestart)),
+            UpdateState::Opened => ("Installer opened".to_string(), None),
+            UpdateState::Failed => ("Update failed, retry".to_string(), Some(Msg::UpdateClicked)),
+        };
+        Some(
+            button(text(label).size(13).color(c.on_accent))
+                .padding([7, 14])
+                .style(move |_, st| {
+                    let hover = matches!(st, button::Status::Hovered | button::Status::Pressed);
+                    button::Style {
+                        background: Some(if hover { theme::mix(c.accent, c.fg, 0.15) } else { c.accent }.into()),
+                        text_color: c.on_accent,
+                        border: iced::Border { radius: 16.0.into(), ..Default::default() },
+                        ..button::Style::default()
+                    }
+                })
+                .on_press_maybe(msg)
+                .into(),
+        )
     }
 
     /// Library sidebar, Spotify-style: covers with names, or (collapsed) just
