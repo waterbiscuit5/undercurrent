@@ -25,6 +25,7 @@ toml = "1.2.3"
 # Decoding cover art to pick the now-playing panel's colour ("image" clashes
 # with iced's image widget, hence the rename).
 imgdecode = { package = "image", version = "0.25", default-features = false, features = ["jpeg", "png"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 # Media keys and now-playing via D-Bus (Linux only).
 [target.'cfg(target_os = "linux")'.dependencies]

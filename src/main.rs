@@ -1439,7 +1439,19 @@ impl App {
     fn on_setup(&mut self, m: setup::Msg) -> Task<Msg> {
         use setup::{Msg as M, Step};
         let unlinked = self.soloist_unlinked;
+        let running = self.remote.is_some();
         let Some(s) = &mut self.setup else { return Task::none() };
+        // Start Soloist without a click once it's installed and has its key.
+        let auto_start = |s: &mut setup::Setup| -> Task<Msg> {
+            match &s.checks.binary {
+                Some(bin) if s.checks.key_saved && !running && !s.busy => {
+                    s.busy = true;
+                    s.note = "Starting Soloist…".into();
+                    Task::perform(setup::start_soloist(bin.clone()), |r| Msg::Setup(setup::Msg::SoloistStarted(r)))
+                }
+                _ => Task::none(),
+            }
+        };
         let recheck = |s: &mut setup::Setup| {
             s.checks = setup::check();
             s.checks.linked &= !unlinked;
@@ -1490,10 +1502,26 @@ impl App {
                     Ok(()) => {
                         s.api_key.clear();
                         s.note = "Key saved.".into();
+                        recheck(s);
+                        return auto_start(s);
                     }
                     Err(e) => s.note = e,
                 }
                 recheck(s);
+            }
+            M::Unpacked(r) => {
+                s.unpacking = false;
+                match r {
+                    Ok(bin) => {
+                        s.note = format!("Unzipped Soloist to {}", bin.parent().unwrap_or(&bin).display());
+                        recheck(s);
+                        return auto_start(s);
+                    }
+                    Err(e) => {
+                        s.unpack_failed = setup::soloist_download();
+                        s.note = format!("Found Soloist in Downloads but {e}");
+                    }
+                }
             }
             M::StartSoloist => {
                 let Some(bin) = s.checks.binary.clone() else { return Task::none() };
@@ -1509,7 +1537,17 @@ impl App {
                 };
                 recheck(s);
             }
-            M::Recheck => recheck(s),
+            M::Recheck => {
+                recheck(s);
+                // Downloaded but not unzipped yet? Do it for them.
+                if s.checks.binary.is_none() && !s.unpacking {
+                    if let Some(zip) = setup::soloist_download().filter(|z| Some(z) != s.unpack_failed.as_ref()) {
+                        s.unpacking = true;
+                        s.note = "Found Soloist in Downloads, unzipping it…".into();
+                        return Task::perform(setup::unpack_soloist(zip), |r| Msg::Setup(M::Unpacked(r)));
+                    }
+                }
+            }
             M::SignIn => {
                 s.busy = true;
                 s.note.clear();
