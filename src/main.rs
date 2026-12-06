@@ -192,6 +192,8 @@ enum Msg {
     /// A newer Soloist download was unzipped (or couldn't be).
     SoloistUpdated(Result<std::path::PathBuf, String>),
     OpenLink(&'static str),
+    /// Open a link built at runtime (e.g. an album on open.spotify.com).
+    OpenUrl(String),
     /// Notice bar buttons.
     StartSoloist,
     SoloistStarted(Result<String, String>),
@@ -807,6 +809,7 @@ impl App {
                 self.soloist_expires = d;
             }
             Msg::OpenLink(url) => setup::open_url(url),
+            Msg::OpenUrl(url) => setup::open_url(&url),
             Msg::SoloistUpdated(r) => {
                 self.updating_soloist = false;
                 match r {
@@ -2809,12 +2812,12 @@ impl App {
         };
 
         // Title row: back, title, optional Play; subtitle below.
-        let (title, subtitle, play): (String, Element<'_, Msg>, Option<String>) = match view {
-            View::Home => (greeting(), dim(String::new(), c), None),
-            View::Settings => ("Settings".into(), dim(String::new(), c), None),
+        let (title, subtitle, play): (String, Option<Element<'_, Msg>>, Option<String>) = match view {
+            View::Home => (greeting(), None, None),
+            View::Settings => ("Settings".into(), None, None),
             View::Tracks(Source::Liked) => (
                 "Liked Songs".into(),
-                dim(self.count_label(&Source::Liked), c),
+                Some(dim(self.count_label(&Source::Liked), c)),
                 None,
             ),
             View::Tracks(Source::Playlist(id)) => {
@@ -2826,7 +2829,7 @@ impl App {
                 }
                 (
                     p.map_or("Playlist".into(), |p| p.name.clone()),
-                    dim(sub, c),
+                    Some(dim(sub, c)),
                     p.map(|p| p.uri.clone()),
                 )
             }
@@ -2837,21 +2840,21 @@ impl App {
                         .push(artist_links(&a.artist_refs, c, 13.0))
                         .push(dim(format!(" · {} · {} songs", a.summary.year, a.tracks.len()), c))
                         .align_y(Alignment::Center);
-                    (a.summary.name.clone(), sub.into(), Some(a.summary.uri.clone()))
+                    (a.summary.name.clone(), Some(sub.into()), Some(a.summary.uri.clone()))
                 }
-                None => ("Album".into(), dim(String::new(), c), None),
+                None => ("Album".into(), None, None),
             },
-            View::Search(q) if q.is_empty() => ("Recent searches".into(), dim(String::new(), c), None),
+            View::Search(q) if q.is_empty() => ("Recent searches".into(), None, None),
             View::Tracks(Source::Search(q)) | View::Search(q) => {
-                (format!("Results for \u{201c}{q}\u{201d}"), dim(String::new(), c), None)
+                (format!("Results for \u{201c}{q}\u{201d}"), None, None)
             }
             View::Tracks(Source::ArtistLiked(_) | Source::ArtistPopular(_)) => {
-                ("Songs".into(), dim(String::new(), c), None)
+                ("Songs".into(), None, None)
             }
-            View::Tracks(s @ Source::Mix(_)) => (self.mix_title(s), dim(self.count_label(s), c), None),
+            View::Tracks(s @ Source::Mix(_)) => (self.mix_title(s), Some(dim(self.count_label(s), c)), None),
             View::Artist(id) => match self.artists.get(id) {
-                Some(a) => (a.name.clone(), dim("Artist".into(), c), Some(a.uri.clone())),
-                None => ("Artist".into(), dim(String::new(), c), None),
+                Some(a) => (a.name.clone(), Some(dim("Artist".into(), c)), Some(a.uri.clone())),
+                None => ("Artist".into(), None, None),
             },
         };
         let mut title_row = row![back].spacing(10).align_y(Alignment::Center);
@@ -2875,17 +2878,33 @@ impl App {
                 self.entry_art(&entry, HERO_COVER),
                 space().height(6),
                 text(title).size(30).font(bold),
-                subtitle,
             ]
+            .push(subtitle)
             .spacing(6)
             .align_x(Alignment::Center);
             if let Some(uri) = play {
-                col = col.push(space().height(4)).push(play_btn(uri));
+                // Spotify's terms want its content attributed and linked back:
+                // a small Spotify icon beside Play opens the page in Spotify.
+                let mut actions = row![play_btn(uri.clone())].spacing(12).align_y(Alignment::Center);
+                if let Some(url) = open_spotify_url(&uri) {
+                    let link = round_icon_button(&ICONS.spotify, 21.0, c.fg, Some(Msg::OpenUrl(url)), &c);
+                    actions = actions.push(iced::widget::tooltip(
+                        link,
+                        container(text("Open in Spotify").size(12)).padding([4, 8]).style(move |_| container::Style {
+                            background: Some(c.surface.into()),
+                            border: iced::Border { radius: 6.0.into(), width: 1.0, color: Color { a: 0.15, ..c.fg } },
+                            ..container::Style::default()
+                        }),
+                        iced::widget::tooltip::Position::Bottom,
+                    ));
+                }
+                col = col.push(space().height(4)).push(actions);
             }
             hero = Some(container(col).center_x(Length::Fill).into());
         } else {
             // Title with its subtitle underneath, as one block beside the back button/photo.
-            title_row = title_row.push(column![text(title).size(26).font(bold), subtitle].spacing(2));
+            // No empty subtitle line: it would push the title above the back button's centre.
+            title_row = title_row.push(column![text(title).size(26).font(bold)].push(subtitle).spacing(2));
             if let Some(uri) = play {
                 title_row = title_row.push(space().width(6)).push(play_btn(uri));
             }
@@ -4379,6 +4398,21 @@ struct Icons {
     circle: svg::Handle,
     /// The app icon, in its own colours (not tinted).
     app: svg::Handle,
+    /// Spotify's icon (attribution + "Open in Spotify"); shown in one plain
+    /// colour, since its brand rules keep the green for black/white backgrounds.
+    spotify: svg::Handle,
+}
+
+/// `spotify:album:ID` → `https://open.spotify.com/album/ID` (albums, playlists,
+/// artists and songs).
+fn open_spotify_url(uri: &str) -> Option<String> {
+    let mut parts = uri.split(':');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some("spotify"), Some(kind @ ("album" | "playlist" | "artist" | "track")), Some(id), None) if !id.is_empty() => {
+            Some(format!("https://open.spotify.com/{kind}/{id}"))
+        }
+        _ => None,
+    }
 }
 
 static ICONS: LazyLock<Icons> = LazyLock::new(|| {
@@ -4405,6 +4439,7 @@ static ICONS: LazyLock<Icons> = LazyLock::new(|| {
         check_circle: h(include_bytes!("../assets/icons/check-circle.svg")),
         circle: h(include_bytes!("../assets/icons/circle.svg")),
         app: h(include_bytes!("../assets/undercurrent.svg")),
+        spotify: h(include_bytes!("../assets/icons/spotify.svg")),
     }
 });
 
