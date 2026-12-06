@@ -1,0 +1,34 @@
+# Maintainer: waterbiscuit5 <53552270+waterbiscuit5@users.noreply.github.com>
+pkgname=undercurrent
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="A lightweight Spotify desktop client in Rust, playing through Spotify Soloist"
+arch=('x86_64' 'aarch64')
+url="https://github.com/waterbiscuit5/undercurrent"
+license=('MIT')
+depends=('gcc-libs' 'glibc' 'libxkbcommon' 'wayland')
+makedepends=('cargo')
+optdepends=('spotify-soloist-bin: the player that makes the sound (needs Spotify Premium)')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP') # replace with the real checksum (updpkgsums) when publishing
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 target/release/undercurrent "$pkgdir/usr/bin/undercurrent"
+  install -Dm644 packaging/undercurrent.desktop "$pkgdir/usr/share/applications/undercurrent.desktop"
+  install -Dm644 assets/undercurrent.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/undercurrent.svg"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

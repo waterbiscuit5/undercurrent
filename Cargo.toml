@@ -29,3 +29,21 @@ imgdecode = { package = "image", version = "0.25", default-features = false, fea
 # Media keys and now-playing via D-Bus (Linux only).
 [target.'cfg(target_os = "linux")'.dependencies]
 mpris-server = { version = "0.11", features = ["tokio"] }
+
+# Release packages: `cargo packager --release` (AppImage on Linux, .exe installer on
+# Windows, .dmg on macOS; each built on its own OS, see .github/workflows/release.yml).
+[package.metadata.packager]
+product-name = "Undercurrent"
+identifier = "io.github.waterbiscuit5.undercurrent"
+category = "Music"
+publisher = "waterbiscuit5"
+copyright = "Copyright (c) 2026 waterbiscuit5"
+homepage = "https://github.com/waterbiscuit5/undercurrent"
+license-file = "LICENSE"
+icons = ["packaging/icons/*.png"]
+before-packaging-command = "cargo build --release"
+out-dir = "target/release"
+
+[[package.metadata.packager.binaries]]
+path = "undercurrent"
+main = true

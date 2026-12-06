@@ -1,0 +1,18 @@
+pkgbase = undercurrent
+	pkgdesc = A lightweight Spotify desktop client in Rust, playing through Spotify Soloist
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/waterbiscuit5/undercurrent
+	arch = x86_64
+	arch = aarch64
+	license = MIT
+	makedepends = cargo
+	depends = gcc-libs
+	depends = glibc
+	depends = libxkbcommon
+	depends = wayland
+	optdepends = spotify-soloist-bin: the player that makes the sound (needs Spotify Premium)
+	source = undercurrent-0.1.0.tar.gz::https://github.com/waterbiscuit5/undercurrent/archive/refs/tags/v0.1.0.tar.gz
+	sha256sums = SKIP
+
+pkgname = undercurrent
