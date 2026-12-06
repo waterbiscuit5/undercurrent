@@ -70,11 +70,14 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
 /// Which release file suits this install.
 fn pick_asset(assets: &[Value], kind: &Install) -> Option<String> {
     let arch = std::env::consts::ARCH; // "x86_64", "aarch64"
-    let wanted = |name: &str| match kind {
-        Install::AppImage(_) => name.ends_with(".AppImage") && name.contains(arch),
-        Install::WindowsInstaller => name.ends_with("-setup.exe"),
-        Install::MacDmg => name.ends_with(".dmg"),
-        Install::PackageManager | Install::Source => false,
+    let wanted = |name: &str| {
+        let name = name.to_lowercase();
+        match kind {
+            Install::AppImage(_) => name.ends_with(".appimage") && name.contains(arch),
+            Install::WindowsInstaller => name.ends_with("-setup.exe"),
+            Install::MacDmg => name.ends_with(".dmg"),
+            Install::PackageManager | Install::Source => false,
+        }
     };
     assets
         .iter()

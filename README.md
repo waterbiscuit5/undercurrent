@@ -15,6 +15,21 @@ library, search, and controls.
 > Undercurrent is an unofficial hobby project. It is not made by, endorsed by
 > or affiliated with Spotify.
 
+## Download
+
+<p align="center">
+  <a href="https://github.com/waterbiscuit5/undercurrent/releases/latest/download/Undercurrent-Setup.exe"><b>Windows</b> (installer)</a> ·
+  <a href="https://github.com/waterbiscuit5/undercurrent/releases/latest/download/Undercurrent.dmg"><b>macOS</b> (Apple Silicon)</a> ·
+  <a href="https://github.com/waterbiscuit5/undercurrent/releases/latest/download/Undercurrent-x86_64.AppImage"><b>Linux</b> (AppImage)</a>
+</p>
+
+Arch Linux: `paru -S undercurrent` (AUR). All versions and release notes are on the
+[Releases page](https://github.com/waterbiscuit5/undercurrent/releases). Undercurrent
+updates itself once installed.
+
+The first time you open it, a setup screen walks you through everything it needs.
+You'll need **Spotify Premium**.
+
 ## Features
 
 - Home page built from your own listening: recents, on repeat, your top
