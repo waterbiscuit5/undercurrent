@@ -953,7 +953,10 @@ impl App {
             }
             Msg::Quit => return iced::exit(),
             Msg::UpdateRestart => {
-                update::restart(&update::install_kind());
+                if let Err(e) = update::restart(&update::install_kind()) {
+                    self.status = format!("Update failed: {e}");
+                    return Task::none();
+                }
                 return iced::exit();
             }
             Msg::PlaylistsLoaded(Ok(p)) => {

@@ -1,8 +1,8 @@
 //! Update checks: is there a newer release on GitHub, and how do we install it?
 //!
 //! How an update is applied depends on how Undercurrent was installed:
-//! an AppImage replaces itself, Windows runs the new installer, macOS opens
-//! the new .dmg. Package-manager installs (AUR, Flatpak) and source builds are
+//! an AppImage replaces itself, Windows runs the new installer silently and
+//! starts again, macOS opens the new .dmg. Package-manager installs (AUR, Flatpak) and source builds are
 //! updated the usual way, so for those we only say a new version is out.
 
 use std::path::PathBuf;
@@ -165,7 +165,13 @@ pub async fn apply(kind: Install, release: Release) -> Result<Applied> {
             std::fs::rename(&new, &path).context("couldn't replace the AppImage")?;
             Ok(Applied::RestartNeeded)
         }
-        Install::WindowsInstaller | Install::MacDmg => {
+        Install::WindowsInstaller => {
+            // Downloaded now; installed by `restart` once this copy has quit
+            // (a running .exe can't be overwritten).
+            download(&url, &windows_installer_path()).await?;
+            Ok(Applied::RestartNeeded)
+        }
+        Install::MacDmg => {
             let name = url.rsplit('/').next().unwrap_or("undercurrent-update");
             let dest = dirs::download_dir().unwrap_or_else(std::env::temp_dir).join(name);
             download(&url, &dest).await?;
@@ -176,21 +182,73 @@ pub async fn apply(kind: Install, release: Release) -> Result<Applied> {
     }
 }
 
-/// Start the (updated) AppImage again.
+/// Where the Windows update's installer waits until restart.
+fn windows_installer_path() -> PathBuf {
+    std::env::temp_dir().join("Undercurrent-update-setup.exe")
+}
+
+/// Windows: a hidden PowerShell waits for this copy to quit, runs the new
+/// installer silently (per-user, so no admin prompt), deletes it, and starts
+/// Undercurrent again (unless the installer already did).
+#[cfg(windows)]
+fn restart_windows() -> Result<()> {
+    use std::os::windows::process::CommandExt;
+
+    let exe = std::env::current_exe().context("couldn't find Undercurrent's executable")?;
+    let installer = windows_installer_path();
+    if !installer.is_file() {
+        anyhow::bail!("the downloaded installer is missing");
+    }
+
+    // PowerShell single-quoted strings: a ' inside is written ''.
+    let q = |p: &std::path::Path| format!("'{}'", p.display().to_string().replace('\'', "''"));
+    let script = format!(
+        "Start-Transcript -LiteralPath {log} -Force | Out-Null; \
+         try {{ \
+             Get-Process -Id {pid} -ErrorAction SilentlyContinue | Wait-Process -Timeout 30 -ErrorAction Stop; \
+             $setup = Start-Process -FilePath {inst} -ArgumentList '/S' -Wait -PassThru -ErrorAction Stop; \
+             if ($setup.ExitCode -ne 0) {{ throw ('Installer exited with code ' + $setup.ExitCode) }}; \
+             $running = Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension({exe})) -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -eq {exe} }}; \
+             if (-not $running) {{ Start-Process -FilePath {exe} -ErrorAction Stop }}; \
+             Remove-Item -LiteralPath {inst} -ErrorAction SilentlyContinue; \
+         }} catch {{ \
+             Write-Host $_.ToString(); \
+             exit 1; \
+         }} finally {{ Stop-Transcript | Out-Null }}",
+        pid = std::process::id(),
+        log = q(&std::env::temp_dir().join("undercurrent-update.log")),
+        inst = q(&installer),
+        exe = q(&exe),
+    );
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .context("couldn't start the Windows update helper")?;
+    Ok(())
+}
+
+/// Start the updated copy again (AppImage), or install and restart (Windows).
 ///
 /// If this copy runs inside a systemd unit (some launchers do that), the new
 /// one must start in its own unit: when we quit, systemd stops everything left
 /// in ours, the new copy included. Without systemd, a plain launch is fine.
-pub fn restart(kind: &Install) {
-    let Install::AppImage(path) = kind else { return };
+pub fn restart(kind: &Install) -> Result<()> {
+    #[cfg(windows)]
+    if *kind == Install::WindowsInstaller {
+        return restart_windows();
+    }
+    let Install::AppImage(path) = kind else { return Ok(()) };
     let via_systemd = std::process::Command::new("systemd-run")
         .args(["--user", "--quiet", "--collect"])
         .arg(path)
         .status()
         .is_ok_and(|s| s.success());
     if !via_systemd {
-        let _ = std::process::Command::new(path).spawn();
+        std::process::Command::new(path).spawn().context("couldn't restart Undercurrent")?;
     }
+    Ok(())
 }
 
 #[cfg(test)]
