@@ -314,8 +314,14 @@ impl Api {
         }
         let status = resp.status();
         if !status.is_success() {
-            let body: Value = resp.json().await.unwrap_or_default();
-            let msg = body["error"]["message"].as_str().unwrap_or("no details");
+            // Usually JSON ({"error":{"message":…}}), but some refusals (an
+            // account that isn't on the developer app's list) are plain text.
+            let text = resp.text().await.unwrap_or_default();
+            let msg = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|b| b["error"]["message"].as_str().map(str::to_string))
+                .unwrap_or_else(|| text.trim().chars().take(200).collect());
+            let msg = if msg.is_empty() { "no details".to_string() } else { msg };
             anyhow::bail!("{status} on {key}: {msg}");
         }
         Ok(resp)
