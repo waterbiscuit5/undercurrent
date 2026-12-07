@@ -54,6 +54,8 @@ main = true
 # Reading the Windows accent colour from the registry.
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"
+# Checking a remembered window position is still on a monitor.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi"] }
 
 # Builds the icon into undercurrent.exe (see build.rs).
 [target.'cfg(windows)'.build-dependencies]
