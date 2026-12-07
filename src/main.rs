@@ -17,6 +17,7 @@ mod spotify;
 mod theme;
 mod tint;
 mod update;
+mod window_state;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -71,16 +72,24 @@ fn main() -> iced::Result {
         .font(include_bytes!("../assets/fonts/Figtree-Regular.ttf").as_slice())
         .font(include_bytes!("../assets/fonts/Figtree-Bold.ttf").as_slice())
         .default_font(UI_FONT)
-        .window(iced::window::Settings {
-            size: iced::Size::new(1100.0, 720.0),
-            platform_specific: platform_window(),
-            // Closing is handled in CloseRequested: pause the music first.
-            exit_on_close_request: false,
-            // The window/taskbar icon (Windows, X11; Wayland uses the .desktop file's).
-            icon: iced::window::icon::from_file_data(include_bytes!("../packaging/icons/256x256.png"), None).ok(),
-            ..Default::default()
-        })
+        .window(window_settings())
         .run()
+}
+
+/// The main window, at last time's size and position where that's wanted
+/// (see window_state.rs).
+fn window_settings() -> iced::window::Settings {
+    let mut settings = iced::window::Settings {
+        size: window_state::DEFAULT_SIZE,
+        platform_specific: platform_window(),
+        // Closing is handled in CloseRequested: save the window, pause the music.
+        exit_on_close_request: false,
+        // The window/taskbar icon (Windows, X11; Wayland uses the .desktop file's).
+        icon: iced::window::icon::from_file_data(include_bytes!("../packaging/icons/256x256.png"), None).ok(),
+        ..Default::default()
+    };
+    window_state::apply(&mut settings);
+    settings
 }
 
 /// A list of tracks Undercurrent can show and play from.
@@ -195,7 +204,9 @@ enum Msg {
     SoloistUpdated(Result<std::path::PathBuf, String>),
     OpenLink(&'static str),
     /// The window's close button (or Alt+F4, Cmd+Q…): pause, then quit.
-    CloseRequested,
+    CloseRequested(iced::window::Id),
+    /// The window's state was saved for next time: now close for real.
+    Close(window_state::Snapshot),
     Quit,
     /// Open a link built at runtime (e.g. an album on open.spotify.com).
     OpenUrl(String),
@@ -624,7 +635,7 @@ impl App {
         let mut subs = vec![
             soloist::subscription(self.ws_url.clone()).map(Msg::Soloist),
             mpris::subscription(self.window_handle).map(Msg::Mpris),
-            iced::window::close_requests().map(|_| Msg::CloseRequested),
+            iced::window::close_requests().map(Msg::CloseRequested),
             iced::time::every(Duration::from_secs(3)).map(|_| Msg::CheckTheme),
             // Only keys not used by a widget (so typing in search doesn't pause).
             keyboard::listen().map(Msg::Key),
@@ -927,7 +938,12 @@ impl App {
                     self.update_state = UpdateState::Available;
                 }
             }
-            Msg::CloseRequested => {
+            Msg::CloseRequested(id) => {
+                // First note the window's size and position for next launch.
+                return window_state::snapshot(id).map(Msg::Close);
+            }
+            Msg::Close(snapshot) => {
+                window_state::remember(snapshot);
                 // Soloist is its own process and would keep playing with the
                 // window gone, so (by default) pause it. Commands go out on a
                 // background connection; give it a moment to send before quitting.
