@@ -329,7 +329,7 @@ fn unit_path() -> Option<PathBuf> {
 pub fn find_soloist() -> Option<PathBuf> {
     // The copy Undercurrent unzipped last, if it's still there.
     if let Some(p) = config_value("soloist_path").map(PathBuf::from) {
-        if p.is_file() {
+        if p.is_file() && runs_here(&p) {
             return Some(p);
         }
     }
@@ -365,7 +365,79 @@ pub fn find_soloist() -> Option<PathBuf> {
         }
         dirs.push(dir);
     }
-    dirs.into_iter().map(|d| d.join(exe)).find(|p| p.is_file())
+    // Skip a copy built for another kind of processor (say, the arm64 download
+    // on an x86_64 PC): it can't run, and picking it would stall setup for good.
+    dirs.into_iter().map(|d| d.join(exe)).find(|p| p.is_file() && runs_here(p))
+}
+
+/// The processor a program was built for ("x86_64" or "aarch64"), read from
+/// its header (ELF on Linux, Mach-O on macOS, PE on Windows). `None` when it
+/// can't tell, e.g. a macOS universal build, which runs on both.
+fn binary_arch(bin: &std::path::Path) -> Option<&'static str> {
+    use std::io::Read;
+    let mut head = [0u8; 4096];
+    let mut file = std::fs::File::open(bin).ok()?;
+    let n = file.read(&mut head).ok()?;
+    let head = &head[..n];
+    let u16_le = |i: usize| Some(u16::from_le_bytes(head.get(i..i + 2)?.try_into().ok()?));
+    let u32_le = |i: usize| Some(u32::from_le_bytes(head.get(i..i + 4)?.try_into().ok()?));
+    if head.starts_with(b"\x7fELF") {
+        let raw = head.get(18..20)?;
+        let machine = if head.get(5) == Some(&2) { u16::from_be_bytes([raw[0], raw[1]]) } else { u16_le(18)? };
+        return match machine {
+            0x3e => Some("x86_64"),
+            0xb7 => Some("aarch64"),
+            _ => None,
+        };
+    }
+    if head.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]) {
+        return match u32_le(4)? {
+            0x0100_0007 => Some("x86_64"),
+            0x0100_000c => Some("aarch64"),
+            _ => None,
+        };
+    }
+    if head.starts_with(b"MZ") {
+        let pe = u32_le(0x3c)? as usize;
+        if head.get(pe..pe + 4)? != b"PE\0\0" {
+            return None;
+        }
+        return match u16_le(pe + 4)? {
+            0x8664 => Some("x86_64"),
+            0xaa64 => Some("aarch64"),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// Can this computer run the program? Unknown builds get the benefit of the
+/// doubt. Arm Macs and Windows on Arm also run x86_64 builds (Rosetta, emulation).
+fn runs_here(bin: &std::path::Path) -> bool {
+    let here = std::env::consts::ARCH;
+    match binary_arch(bin) {
+        None => true,
+        Some(a) if a == here => true,
+        Some("x86_64") => here == "aarch64" && (cfg!(target_os = "macos") || cfg!(windows)),
+        Some(_) => false,
+    }
+}
+
+/// The name people see on Spotify's downloads page for a processor type.
+fn arch_label(arch: &str) -> &str {
+    if arch == "aarch64" { "arm64" } else { arch }
+}
+
+/// Does a download's file name say it's for a different processor than this one?
+fn names_other_arch(name: &str) -> bool {
+    let n = name.to_lowercase();
+    let arm = ["arm64", "aarch64"].iter().any(|t| n.contains(t));
+    let x86 = ["x86_64", "amd64", "x64"].iter().any(|t| n.contains(t));
+    match std::env::consts::ARCH {
+        "x86_64" => arm && !x86,
+        "aarch64" => x86 && !arm && !(cfg!(target_os = "macos") || cfg!(windows)),
+        _ => false,
+    }
 }
 
 /// Where Undercurrent unzips Soloist: %LOCALAPPDATA%\\Programs\\Soloist on
@@ -379,7 +451,9 @@ fn install_dir() -> Option<PathBuf> {
 }
 
 /// The newest Soloist download (.zip on Windows; .tar.gz on Linux and macOS)
-/// in the Downloads folder, if there is one.
+/// in the Downloads folder, if there is one. One whose name says it's for
+/// another processor is only picked when there's nothing else, so unpacking it
+/// can explain what's wrong.
 pub fn soloist_download() -> Option<PathBuf> {
     let rd = std::fs::read_dir(dirs::download_dir()?).ok()?;
     rd.flatten()
@@ -387,8 +461,11 @@ pub fn soloist_download() -> Option<PathBuf> {
             let n = e.file_name().to_string_lossy().to_lowercase();
             n.contains("soloist") && [".zip", ".tar.gz", ".tgz", ".tar"].iter().any(|x| n.ends_with(x))
         })
-        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-        .max_by_key(|(t, _)| *t)
+        .filter_map(|e| {
+            let fits = !names_other_arch(&e.file_name().to_string_lossy());
+            Some(((fits, e.metadata().ok()?.modified().ok()?), e.path()))
+        })
+        .max_by_key(|(k, _)| *k)
         .map(|(_, p)| p)
 }
 
@@ -423,6 +500,15 @@ pub async fn unpack_soloist(zip_path: PathBuf) -> Result<PathBuf, String> {
         }
         let exe = if cfg!(windows) { "soloist.exe" } else { "soloist" };
         let bin = find_in(&dest, exe, 3).ok_or("the zip didn't contain the Soloist program")?;
+        if !runs_here(&bin) {
+            let built = binary_arch(&bin).map(arch_label).unwrap_or("other");
+            let _ = std::fs::remove_dir_all(&dest);
+            return Err(format!(
+                "it's the {built} build, and this computer needs the {} one. Download that into \
+                 Downloads and Undercurrent picks it up.",
+                arch_label(std::env::consts::ARCH)
+            ));
+        }
         save_config("soloist_path", Some(&bin.to_string_lossy())).map_err(|e| e.to_string())?;
         Ok(bin)
     })
@@ -1077,5 +1163,97 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         assert!(std::fs::metadata(&bin).unwrap().permissions().mode() & 0o111 != 0, "still executable");
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// The start of a 64-bit little-endian ELF program for `machine`.
+    fn elf(machine: u16) -> Vec<u8> {
+        let mut h = vec![0u8; 64];
+        h[..4].copy_from_slice(b"\x7fELF");
+        h[4] = 2; // 64-bit
+        h[5] = 1; // little-endian
+        h[18..20].copy_from_slice(&machine.to_le_bytes());
+        h
+    }
+
+    #[test]
+    fn reads_program_arch() {
+        let dir = std::env::temp_dir().join(format!("undercurrent-arch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cases: [(&str, Vec<u8>, Option<&str>); 4] = [
+            ("x86", elf(0x3e), Some("x86_64")),
+            ("arm", elf(0xb7), Some("aarch64")),
+            ("script", b"#!/bin/sh\n".to_vec(), None),
+            ("empty", vec![], None),
+        ];
+        for (name, body, want) in cases {
+            let p = dir.join(name);
+            std::fs::write(&p, body).unwrap();
+            assert_eq!(binary_arch(&p), want, "{name}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The 2026-12-07 soft lock: the arm64 Soloist on an x86_64 PC. Setup must
+    /// refuse it, not remember an installed one, and take the right download.
+    #[cfg(target_arch = "x86_64")]
+    #[tokio::test]
+    async fn wrong_arch_soloist_never_sticks() {
+        let _env = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("undercurrent-arch-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (dl, data, cfg) = (root.join("Downloads"), root.join("data"), root.join("config"));
+        for d in [&dl, &data, &cfg] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(cfg.join("user-dirs.dirs"), format!("XDG_DOWNLOAD_DIR=\"{}\"\n", dl.display())).unwrap();
+        // SAFETY: tests touching these variables hold ENV_LOCK.
+        unsafe {
+            std::env::set_var("XDG_DATA_HOME", &data);
+            std::env::set_var("XDG_CONFIG_HOME", &cfg);
+        }
+        let make = |name: &str, body: &[u8]| {
+            let path = dl.join(name);
+            let gz = flate2::write::GzEncoder::new(std::fs::File::create(&path).unwrap(), Default::default());
+            let mut tar = tar::Builder::new(gz);
+            let mut h = tar::Header::new_gnu();
+            h.set_size(body.len() as u64);
+            h.set_mode(0o755);
+            h.set_cksum();
+            tar.append_data(&mut h, "soloist_release/soloist", body).unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+            path
+        };
+
+        // Only the arm64 download: unpacking it fails with a clear reason.
+        let arm = make("soloist_release_arm64.tar.gz", &elf(0xb7));
+        assert_eq!(soloist_download(), Some(arm.clone()));
+        let err = unpack_soloist(arm.clone()).await.unwrap_err();
+        assert!(err.contains("arm64") && err.contains("x86_64"), "{err}");
+        assert_eq!(find_soloist(), None);
+
+        // Already installed by v0.1.0 and remembered: it's ignored, not "Installed".
+        let stuck = data.join("undercurrent/soloist/soloist_release_arm64/soloist_release/soloist");
+        std::fs::create_dir_all(stuck.parent().unwrap()).unwrap();
+        std::fs::write(&stuck, elf(0xb7)).unwrap();
+        save_config("soloist_path", Some(&stuck.to_string_lossy())).unwrap();
+        assert_eq!(find_soloist(), None);
+
+        // The x86_64 download is picked even though the arm64 one is newer.
+        let x86 = make("soloist_release_x86_64.tar.gz", &elf(0x3e));
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        std::fs::File::options().write(true).open(&arm).unwrap().set_modified(later).unwrap();
+        assert_eq!(soloist_download(), Some(x86.clone()));
+        let bin = unpack_soloist(x86).await.unwrap();
+        assert_eq!(find_soloist(), Some(bin));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn spots_other_arch_downloads() {
+        assert!(names_other_arch("soloist_release_arm64.tar.gz"));
+        assert!(names_other_arch("Soloist-AARCH64.zip"));
+        assert!(!names_other_arch("soloist_release_x86_64.tar.gz"));
+        assert!(!names_other_arch("soloist.tar.gz"));
     }
 }

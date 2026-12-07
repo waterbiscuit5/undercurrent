@@ -99,6 +99,14 @@ with `--setup`.
   row can still get some features blocked for a few hours.
 - On the [Noctalia](https://github.com/noctalia-dev/noctalia) desktop it follows
   your wallpaper's colors.
+- Stuck at the Soloist step after downloading the wrong build (arm64 instead of
+  x86_64)? Version 0.1.1 sorts that out by itself. On 0.1.0 (Linux), remove the
+  wrong copy, then reopen Undercurrent with the right download in Downloads:
+
+  ```sh
+  rm -r ~/.local/share/undercurrent/soloist
+  sed -i '/^soloist_path/d' ~/.config/undercurrent/config.toml
+  ```
 
 ## Privacy
 
