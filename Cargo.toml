@@ -1,6 +1,6 @@
 [package]
 name = "undercurrent"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "A lightweight Spotify desktop client in Rust, playing through Spotify Soloist"
 license = "MIT"
