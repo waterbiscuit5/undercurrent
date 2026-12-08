@@ -77,8 +77,11 @@ with `--setup`.
 
 - Home page built from your own listening: recents, on repeat, your top
   artists, latest releases from your artists, forgotten favorites
-- Liked Songs, your playlists and saved albums in a collapsible sidebar
-- Album and artist pages; search for songs, albums, artists and playlists
+- Liked Songs, your playlists and saved albums in a collapsible sidebar,
+  including Spotify-made playlists you've saved (like "This Is …" and your mixes)
+- Album and artist pages; search for songs, albums, artists and playlists, or
+  paste a Spotify link to open it
+- Add albums and other people's playlists to your library from their page
 - ♥ to like a song in one click; + to add it to playlists or take it out
 - Now-playing panel with a big cover and the queue, tinted by the cover's color
 - Right-click menu on songs: play, add to queue, add to or remove from playlists,
@@ -94,13 +97,19 @@ with `--setup`.
 - Spotify's Web API no longer gives apps like this recommendations, editorial
   playlists or Made For You mixes, so Home is built from your own listening
   instead.
+- Spotify only shows apps like this the songs in **your own** playlists. Other
+  people's playlists and Spotify's own ("This Is …", mixes, editorial ones)
+  open with their cover and a Play button, and their songs fill in from what's
+  coming up while they play, so a page can be incomplete until you've listened
+  through. Spotify also won't let apps save its own playlists to your library,
+  so those are kept in Undercurrent's sidebar only.
 - Spotify rate-limits developer apps (limits unpublished). Undercurrent caches
   what it can and backs off when asked, but restarting it dozens of times in a
   row can still get some features blocked for a few hours.
 - On the [Noctalia](https://github.com/noctalia-dev/noctalia) desktop it follows
   your wallpaper's colors.
 - Stuck at the Soloist step after downloading the wrong build (arm64 instead of
-  x86_64)? Version 0.1.1 sorts that out by itself. On 0.1.0 (Linux), remove the
+  x86_64)? Version 0.1.1 and later sort that out by themselves. On 0.1.0 (Linux), remove the
   wrong copy, then reopen Undercurrent with the right download in Downloads:
 
   ```sh
