@@ -485,10 +485,12 @@ impl Api {
         let (kind, id) = (parts.next()?, parts.next()?);
         let item = match kind {
             "playlist" => {
-                let p = self
-                    .get(&format!("{API}/playlists/{id}?fields=name,uri,owner(display_name),images"))
-                    .await
-                    .ok()?;
+                let Ok(p) = self.get(&format!("{API}/playlists/{id}?fields=name,uri,owner(display_name),images")).await
+                else {
+                    // Spotify's own playlists ("This Is …", mixes) are hidden from
+                    // apps like this one; the public link preview still names them.
+                    return self.playlist_preview(id).await.ok().map(|p| HomeEntry::Item(playlist_home_item(&p)));
+                };
                 let owner = p["owner"]["display_name"].as_str().unwrap_or_default();
                 HomeItem {
                     kind: HomeKind::Playlist,
@@ -599,6 +601,57 @@ impl Api {
         Ok(r["tracks"]["items"].as_array().and_then(|a| a.first()).and_then(parse_track))
     }
 
+    /// Name and cover of a playlist the Web API won't show us (Spotify's own:
+    /// "This Is …", "Made for you" mixes, editorial ones), from the public link
+    /// preview (oEmbed) that Spotify offers for embedding. No song list.
+    pub async fn playlist_preview(&self, id: &str) -> Result<Playlist> {
+        anyhow::ensure!(id.chars().all(|c| c.is_ascii_alphanumeric()), "not a playlist id: {id}");
+        let url = format!("https://open.spotify.com/oembed?url=https%3A%2F%2Fopen.spotify.com%2Fplaylist%2F{id}");
+        let v: Value = self
+            .http
+            .get(&url)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(Playlist {
+            id: id.to_string(),
+            name: v["title"].as_str().context("no title in the link preview")?.to_string(),
+            uri: format!("spotify:playlist:{id}"),
+            owner: "Spotify".into(),
+            owner_id: "spotify".into(),
+            collaborative: false,
+            image_url: v["thumbnail_url"].as_str().map(str::to_string),
+        })
+    }
+
+    /// A playlist's name, owner and cover, for one whose songs Spotify won't
+    /// show (someone else's): the details still come through. Spotify's own
+    /// playlists are hidden completely, so fall back to the link preview.
+    pub async fn playlist_info(&self, id: &str) -> Result<Playlist> {
+        match self
+            .get(&format!("{API}/playlists/{id}?fields=id,name,uri,owner(id,display_name),collaborative,images"))
+            .await
+        {
+            Ok(v) => parse_playlist(&v).context("unexpected playlist data"),
+            Err(_) => self.playlist_preview(id).await,
+        }
+    }
+
+    /// Which of these (song/album/playlist URIs) are in your library. This
+    /// works even for Spotify's own playlists, which apps can't otherwise see.
+    pub async fn in_library(&self, uris: &[String]) -> Result<Vec<bool>> {
+        let mut out = Vec::new();
+        for chunk in uris.chunks(40) {
+            let joined = chunk.join(",").replace(':', "%3A").replace(',', "%2C");
+            let v = self.get(&format!("{API}/me/library/contains?uris={joined}")).await?;
+            let flags: Vec<bool> = serde_json::from_value(v).context("unexpected library check answer")?;
+            out.extend(flags);
+        }
+        Ok(out)
+    }
+
     /// Your Spotify user id (to know which playlists are yours) and display name.
     pub async fn user_id(&self) -> Result<(String, String)> {
         let me = self.get(&format!("{API}/me")).await?;
@@ -607,9 +660,10 @@ impl Api {
         Ok((id, name))
     }
 
-    /// Like (save) or unlike a song. Since February 2026 this is one
+    /// Save something to your library or remove it: a song (Liked Songs), an
+    /// album or someone else's playlist. Since February 2026 this is one
     /// `/me/library` endpoint taking URIs (the old `/me/tracks` PUT/DELETE is gone).
-    pub async fn set_liked(&self, uri: &str, liked: bool) -> Result<()> {
+    pub async fn set_saved(&self, uri: &str, liked: bool) -> Result<()> {
         let url = format!("{API}/me/library?uris={}", uri.replace(':', "%3A"));
         let key = endpoint_key(&url);
         self.not_blocked(&key)?;
@@ -793,6 +847,18 @@ fn parse_artist_summary(a: &Value) -> Option<ArtistSummary> {
         name: a["name"].as_str()?.to_string(),
         image_url: pick_image(&a["images"], 150),
     })
+}
+
+/// A playlist as a Home/Recents entry.
+pub fn playlist_home_item(p: &Playlist) -> HomeItem {
+    HomeItem {
+        kind: HomeKind::Playlist,
+        id: p.id.clone(),
+        name: p.name.clone(),
+        subtitle: if p.owner.is_empty() { "Playlist".into() } else { format!("Playlist · {}", p.owner) },
+        uri: p.uri.clone(),
+        image_url: p.image_url.clone(),
+    }
 }
 
 fn parse_playlist(p: &Value) -> Option<Playlist> {

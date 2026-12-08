@@ -46,6 +46,19 @@ pub struct Library {
     /// this field existed (treated as fresh, and stamped on the next save).
     #[serde(default)]
     pub saved_at: u64,
+    /// Spotify's own playlists in your library. The Web API won't list them,
+    /// so Undercurrent keeps its own list (ones you pin, and ones Spotify
+    /// confirms you saved). Your choice, so it outlives the 30-day expiry.
+    #[serde(default)]
+    pub pinned: Vec<Playlist>,
+    /// Ids of Spotify playlists you removed in Undercurrent; Spotify won't let
+    /// apps remove them, so don't put them back when it still says "saved".
+    #[serde(default)]
+    pub unpinned: Vec<String>,
+    /// Playlists whose songs were pieced together from Soloist's queue (the
+    /// songs themselves are in `playlist_tracks`), and whether heard on shuffle.
+    #[serde(default)]
+    pub queue_lists: HashMap<String, bool>,
 }
 
 fn now_ms() -> u64 {
@@ -68,8 +81,14 @@ pub fn load() -> Option<Library> {
         // Too old: drop Spotify's content, keep only your own recent searches.
         log::info!("library cache is over 30 days old; starting fresh");
         let _ = std::fs::remove_file(&path);
-        return Some(Library { version: VERSION, searches: lib.searches, ..Library::default() })
-            .filter(|l| !l.searches.is_empty());
+        return Some(Library {
+            version: VERSION,
+            searches: lib.searches,
+            pinned: lib.pinned,
+            unpinned: lib.unpinned,
+            ..Library::default()
+        })
+        .filter(|l| !l.searches.is_empty() || !l.pinned.is_empty() || !l.unpinned.is_empty());
     }
     Some(lib)
 }
