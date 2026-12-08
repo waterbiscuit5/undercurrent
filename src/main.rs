@@ -4049,22 +4049,9 @@ impl App {
                 (Some(_), true) => c.accent,
                 (Some(_), false) => c.fg,
             };
-            // When on: accent icon on a soft accent circle, plus a dot underneath
-            // (like Spotify), so it's obvious at a glance.
+            // When on: accent icon on a soft accent circle, so it's obvious at a glance.
             let lit = on && msg.is_some();
-            let dot = container(space())
-                .width(4)
-                .height(4)
-                .style(move |_| container::Style {
-                    background: lit.then(|| c.accent.into()),
-                    border: iced::Border { radius: 2.0.into(), ..Default::default() },
-                    ..container::Style::default()
-                });
-            // An empty gap above the icon, as tall as the dot below, keeps the icon
-            // itself dead centre in its circle.
-            let face = column![space().height(4), icon(handle, 20.0, tint), dot]
-                .spacing(2)
-                .align_x(Alignment::Center);
+            let face = icon(handle, 20.0, tint);
             button(container(face).center(Length::Fill))
                 .width(40)
                 .height(40)
