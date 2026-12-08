@@ -180,6 +180,8 @@ enum Msg {
     HiddenPlaylist(String, Result<(Playlist, bool), String>),
     /// Hidden playlists Spotify confirmed are in your library.
     HiddenSaved(Result<Vec<Playlist>, String>),
+    /// Home's Try again, after your library or Home failed to load.
+    RetryLoad,
     /// The add-to-library button on an album or someone else's playlist page.
     ToggleSaved(Source),
     /// Spotify answered: the album/playlist and whether it's now in your library.
@@ -449,6 +451,8 @@ struct App {
     unpinned: HashSet<String>,
     /// Playlists Spotify hides from apps: name, cover and Play, but no songs.
     hidden: HashSet<String>,
+    /// Why your library or Home couldn't load (shown on Home with Try again).
+    load_error: Option<String>,
     /// Those whose songs we've pieced together from Soloist's queue, and
     /// whether any were heard on shuffle (so the order isn't the playlist's).
     queue_lists: HashMap<String, bool>,
@@ -818,26 +822,15 @@ impl App {
                     s.step = setup::Step::Done;
                 }
                 self.api = Some(api.clone());
-                self.status = "Loading your library…".into();
-                let albums_api = api.clone();
-                let id_api = api.clone();
-                let playlists = Task::perform(
-                    async move { api.playlists().await.map_err(|e| format!("{e:#}")) },
-                    Msg::PlaylistsLoaded,
-                );
-                // Refresh Liked Songs too (used for "your liked songs" on artist pages).
-                let albums = Task::perform(
-                    async move { albums_api.saved_albums().await.map_err(|e| format!("{e:#}")) },
-                    Msg::SavedAlbumsLoaded,
-                );
-                let user_id = Task::perform(
-                    async move { id_api.user_id().await.map_err(|e| format!("{e:#}")) },
-                    Msg::UserId,
-                );
-                let mut tasks =
-                    vec![playlists, albums, user_id, self.ensure_loaded(&View::Tracks(Source::Liked))];
-                tasks.push(self.ensure_loaded(&self.current().clone()));
-                return Task::batch(tasks);
+                return self.load_library(api);
+            }
+            Msg::RetryLoad => {
+                let Some(api) = self.api.clone() else { return Task::none() };
+                self.load_error = None;
+                self.home_fresh = false;
+                self.pending.remove(&View::Home);
+                let home = self.ensure_loaded(&View::Home);
+                return Task::batch([self.load_library(api), home]);
             }
             Msg::SignedIn(Err(e)) if e.starts_with(spotify::OFFLINE) => {
                 // No internet yet (e.g. just woke up): keep trying quietly.
@@ -1008,6 +1001,7 @@ impl App {
             }
             Msg::PlaylistsLoaded(Ok(p)) => {
                 self.library_ready = true;
+                self.load_error = None;
                 self.set_playlists(p);
                 self.status.clear();
                 self.save_cache();
@@ -1017,6 +1011,7 @@ impl App {
             Msg::PlaylistsLoaded(Err(e)) => {
                 self.library_ready = true; // show the player and the error rather than spin forever
                 self.status = friendly("load your playlists", &e);
+                self.load_error = Some(format!("Couldn't load your library: {}.", why(&e)));
             }
             Msg::SavedAlbumsLoaded(Ok(albums)) => {
                 self.saved_albums = albums;
@@ -1391,7 +1386,10 @@ impl App {
                         self.save_cache();
                         return Task::batch([self.fetch_home_images(), self.check_hidden_saved(spotify_made)]);
                     }
-                    Err(e) => self.status = friendly("load Home", &e),
+                    Err(e) => {
+                        self.status = friendly("load Home", &e);
+                        self.load_error.get_or_insert(format!("Couldn't load Home: {}.", why(&e)));
+                    }
                 }
             }
             Msg::ImageLoaded(url, result) => {
@@ -2375,6 +2373,31 @@ impl App {
                 }));
             }
         }
+        Task::batch(tasks)
+    }
+
+    /// Fetch your playlists, saved albums, Liked Songs, user id and the page
+    /// you're on (after sign-in, and on Home's Try again).
+    fn load_library(&mut self, api: Api) -> Task<Msg> {
+        self.status = "Loading your library…".into();
+        let albums_api = api.clone();
+        let id_api = api.clone();
+        let playlists = Task::perform(
+            async move { api.playlists().await.map_err(|e| format!("{e:#}")) },
+            Msg::PlaylistsLoaded,
+        );
+        // Refresh Liked Songs too (used for "your liked songs" on artist pages).
+        let albums = Task::perform(
+            async move { albums_api.saved_albums().await.map_err(|e| format!("{e:#}")) },
+            Msg::SavedAlbumsLoaded,
+        );
+        let user_id = Task::perform(
+            async move { id_api.user_id().await.map_err(|e| format!("{e:#}")) },
+            Msg::UserId,
+        );
+        self.fresh.remove(&Source::Liked);
+        let mut tasks = vec![playlists, albums, user_id, self.ensure_loaded(&View::Tracks(Source::Liked))];
+        tasks.push(self.ensure_loaded(&self.current().clone()));
         Task::batch(tasks)
     }
 
@@ -3420,6 +3443,17 @@ impl App {
                 scrollable(cards).direction(scrollable::Direction::Horizontal(
                     scrollable::Scrollbar::new().width(4).scroller_width(4).spacing(6),
                 )),
+            );
+        } else if let Some(problem) = &self.load_error {
+            col = col.push(
+                column![
+                    text(problem.clone()).size(14).color(c.fg),
+                    button(text("Try again").size(14))
+                        .padding([6, 16])
+                        .style(button::primary)
+                        .on_press(Msg::RetryLoad),
+                ]
+                .spacing(10),
             );
         } else if !self.home_fresh {
             col = col.push(dim("Loading your recent listening…".into(), c));
@@ -4728,22 +4762,59 @@ const SOLOIST_GRACE_MS: u64 = 5000;
 /// the album: Spotify is having trouble…"). The full error goes to the log.
 fn friendly(action: &str, e: &str) -> String {
     log::warn!("couldn't {action}: {e}");
-    let why = if let Some(rest) = e.split("for another ").nth(1) {
+    format!("Couldn't {action}: {}.", why(e))
+}
+
+/// Plain words for an error from Spotify (or the network). Errors from
+/// `Api::check` look like "403 Forbidden on /me/playlists: <Spotify's message>".
+fn why(e: &str) -> String {
+    let lower = e.to_lowercase();
+    // "403 Forbidden", even with context in front ("loading x: 403 Forbidden on /…").
+    let status = e.split(" on /").next().unwrap_or(e).rsplit(": ").next().unwrap_or(e).trim();
+    // Spotify's own message, when it sent a real one.
+    let said = e
+        .split_once(" on /")
+        .and_then(|(_, rest)| rest.split_once(": "))
+        .map(|(_, m)| m.trim().trim_end_matches('.'))
+        .filter(|m| !m.is_empty() && *m != "no details" && !m.eq_ignore_ascii_case("forbidden"));
+    if let Some(rest) = e.split("for another ").nth(1) {
         format!("Spotify asked Undercurrent to slow down. Try again in {}", rest.trim())
-    } else if e.contains("error sending request") || e.contains("dns") || e.contains(spotify::OFFLINE) {
+    } else if lower.contains("error sending request")
+        || lower.contains("dns")
+        || lower.contains("timed out")
+        || e.contains(spotify::OFFLINE)
+    {
         "can't reach Spotify. Check your internet connection".into()
-    } else if e.contains("401") {
+    } else if lower.contains("premium subscription required for the owner") {
+        "the Spotify account that owns your developer app needs Premium. If Premium only just started, \
+         Spotify can take a few hours to notice"
+            .into()
+    } else if lower.contains("may not be registered") || lower.contains("not registered") {
+        "this Spotify account isn't on your developer app's list. Add it under User Management at \
+         developer.spotify.com/dashboard"
+            .into()
+    } else if lower.contains("premium required") {
+        "playing music needs Spotify Premium on the account you signed in with".into()
+    } else if lower.contains("no active device") {
+        "Soloist isn't connected to Spotify. Check it's running, and linked in Settings".into()
+    } else if lower.contains("restriction violated") {
+        "Spotify won't allow that for what's playing right now".into()
+    } else if status.starts_with("401") {
         "Spotify signed you out. Restart Undercurrent to sign in again".into()
-    } else if e.contains("403") {
-        "Spotify doesn't let apps like Undercurrent do that".into()
-    } else if e.contains("404") {
+    } else if status.starts_with("403") {
+        match said {
+            Some(m) => format!("Spotify refused: \u{201c}{m}\u{201d}"),
+            None => "Spotify doesn't let apps like Undercurrent do that".into(),
+        }
+    } else if status.starts_with("404") {
         "Spotify couldn't find it".into()
-    } else if e.contains(" 5") && (e.contains("500") || e.contains("502") || e.contains("503")) {
+    } else if status.starts_with('5') {
         "Spotify is having trouble right now. Try again in a bit".into()
+    } else if let Some(m) = said {
+        format!("Spotify said \u{201c}{m}\u{201d}")
     } else {
         "something went wrong. Try again in a moment".into()
-    };
-    format!("Couldn't {action}: {why}.")
+    }
 }
 
 /// Cover size at the top of playlist/album pages (Spotify's is ~232).
@@ -5041,6 +5112,21 @@ mod link_tests {
 
     fn names(t: &[Track]) -> String {
         t.iter().map(|t| t.name.as_str()).collect()
+    }
+
+    #[test]
+    fn errors_in_plain_words() {
+        let owner = "403 Forbidden on /me: Active premium subscription required for the owner of the app. When the subscription status changes, it can take a few hours before requests are allowed again.";
+        assert!(why(owner).contains("owns your developer app needs Premium"));
+        assert!(why("403 Forbidden on /me: Check settings on developer.spotify.com/dashboard, the user may not be registered.").contains("User Management"));
+        assert!(why("404 Not Found on /me/player/play: Player command failed: No active device found").contains("Soloist isn't connected"));
+        assert_eq!(why("403 Forbidden on /playlists/x/items: Forbidden"), "Spotify doesn't let apps like Undercurrent do that");
+        assert_eq!(why("403 Forbidden on /x: no details"), "Spotify doesn't let apps like Undercurrent do that");
+        assert_eq!(why("403 Forbidden on /x: Something new."), "Spotify refused: \u{201c}Something new\u{201d}");
+        assert_eq!(why("400 Bad Request on /x: Invalid limit"), "Spotify said \u{201c}Invalid limit\u{201d}");
+        assert!(why("Spotify is rate-limiting this (/me) for another 4 min").ends_with("4 min"));
+        assert!(why("503 Service Unavailable on /me: no details").contains("having trouble"));
+        assert_eq!(why("loading the album: 404 Not Found on /albums/x: no details"), "Spotify couldn't find it");
     }
 
     #[test]
