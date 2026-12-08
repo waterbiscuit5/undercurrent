@@ -6,7 +6,7 @@ A lightweight, native desktop player for Spotify, written in Rust. Music for
 the background: it starts instantly, stays out of the way, and takes its colors
 from your desktop.
 
-<!-- TODO: screenshot -->
+![Undercurrent's Home page, in colors taken from the desktop's accent color](docs/screenshots/home.png)
 
 Audio plays through [Spotify Soloist](https://developer.spotify.com/documentation/soloist),
 Spotify's official headless player. Undercurrent is the window around it: your
@@ -89,8 +89,20 @@ with `--setup`.
 - DJ
 - Media keys, headphone buttons and your system's now-playing controls
 - Keyboard: Space play/pause, Ctrl+F search, Alt+← or the mouse back button to go back
-- Follows your system's accent color, or a built-in navy and blue theme
+- Follows your system's accent color, or a built-in navy and blue theme:
+
+  ![The built-in navy and blue theme](docs/screenshots/home-harbor.png)
 - Library cached on disk, so it opens instantly
+
+## How light is it?
+
+In a quick, unscientific check on Fedora (KDE), with the same song playing
+and both apps sitting on their Home page, Undercurrent and Soloist together
+used **116 MB** of memory against **968 MB** for the Spotify app. That's PSS,
+which splits shared memory fairly between processes, summed over every
+process each app runs (Spotify's 11, Undercurrent's 1 plus Soloist's 2).
+Your numbers will vary with your system, library and how long it's been
+running.
 
 ## Good to know
 
