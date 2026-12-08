@@ -873,6 +873,66 @@ fn parse_playlist(p: &Value) -> Option<Playlist> {
     })
 }
 
+/// Start of the error when a browser sign-in was called off (a newer one
+/// started, or setup went Back): not a failure worth showing.
+pub const SIGN_IN_CANCELLED: &str = "sign-in cancelled";
+
+/// Counts browser sign-ins; one that finishes after a newer one started (or
+/// after `cancel_browser_sign_in`) is stale and thrown away.
+static SIGN_IN_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Whether a browser sign-in is waiting for Spotify's redirect right now.
+static SIGN_IN_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sign in through the browser. librespot-oauth waits for Spotify's redirect
+/// with a blocking accept() on the redirect port that nothing can cancel, so:
+/// it runs on a blocking thread (never an async worker), and any earlier wait
+/// still holding the port is woken first, or this one couldn't listen and the
+/// browser's answer would go to the old wait, whose PKCE secret doesn't match.
+async fn browser_sign_in(client: librespot_oauth::OAuthClient) -> Result<librespot_oauth::OAuthToken> {
+    use std::sync::atomic::Ordering::SeqCst;
+    wake_waiting_sign_in().await;
+    let generation = SIGN_IN_GEN.fetch_add(1, SeqCst) + 1;
+    SIGN_IN_WAITING.store(true, SeqCst);
+    let handle = tokio::runtime::Handle::current();
+    let result = tokio::task::spawn_blocking(move || handle.block_on(client.get_access_token_async())).await;
+    if SIGN_IN_GEN.load(SeqCst) == generation {
+        SIGN_IN_WAITING.store(false, SeqCst);
+    } else {
+        anyhow::bail!("{SIGN_IN_CANCELLED}");
+    }
+    Ok(result.context("sign-in thread failed")??)
+}
+
+/// Call off a browser sign-in that's still waiting (setup's Back button).
+pub async fn cancel_browser_sign_in() {
+    wake_waiting_sign_in().await;
+}
+
+/// Mark any waiting sign-in stale and knock on the redirect port so its
+/// accept() returns and frees the port. Then wait (briefly) for the port.
+async fn wake_waiting_sign_in() {
+    use std::sync::atomic::Ordering::SeqCst;
+    if !SIGN_IN_WAITING.swap(false, SeqCst) {
+        return;
+    }
+    SIGN_IN_GEN.fetch_add(1, SeqCst);
+    let addr = REDIRECT_URI.trim_start_matches("http://").split('/').next().unwrap_or("127.0.0.1:8888").to_string();
+    if let Ok(mut stream) = tokio::net::TcpStream::connect(&addr).await {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _ = stream.write_all(b"GET /callback?error=cancelled HTTP/1.1\r\n\r\n").await;
+        let mut sink = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut sink)).await;
+    }
+    // The old listener closes once it has answered; give the OS a moment.
+    for _ in 0..20 {
+        if std::net::TcpListener::bind(&addr).is_ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    log::warn!("the redirect port {addr} is still busy");
+}
+
 async fn fetch_token(client_id: &str) -> Result<Token> {
     let client = OAuthClientBuilder::new(client_id, REDIRECT_URI, SCOPES.to_vec())
         .open_in_browser()
@@ -895,11 +955,11 @@ async fn fetch_token(client_id: &str) -> Result<Token> {
             Err(e) if !online().await => anyhow::bail!("{OFFLINE}: can't reach Spotify ({e})"),
             Err(e) => {
                 log::warn!("saved login didn't work ({e}), signing in again");
-                client.get_access_token_async().await?
+                browser_sign_in(client).await?
             }
         },
         None if !online().await => anyhow::bail!("{OFFLINE}: can't reach Spotify"),
-        None => client.get_access_token_async().await?,
+        None => browser_sign_in(client).await?,
     };
 
     // Spotify doesn't always hand back a new refresh token; keep the old one then.
@@ -925,4 +985,33 @@ async fn fetch_token(client_id: &str) -> Result<Token> {
         // Refresh a minute early so a request never races the expiry.
         expires: token.expires_at - Duration::from_secs(60),
     })
+}
+
+#[cfg(test)]
+mod sign_in_tests {
+    use super::*;
+
+    fn client() -> librespot_oauth::OAuthClient {
+        // No browser: the real library still binds the redirect port and waits.
+        OAuthClientBuilder::new("test-client", REDIRECT_URI, vec!["user-read-private"]).build().unwrap()
+    }
+
+    /// Back in setup, or a second sign-in, must free a wait that nothing else
+    /// would ever end (the browser tab was closed).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn waiting_sign_in_can_be_called_off() {
+        let first = tokio::spawn(browser_sign_in(client()));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // A second sign-in replaces the first: the first ends as cancelled...
+        let second = tokio::spawn(browser_sign_in(client()));
+        let first = tokio::time::timeout(Duration::from_secs(5), first).await.expect("first wait never ended");
+        assert!(first.unwrap().unwrap_err().to_string().starts_with(SIGN_IN_CANCELLED));
+        // ...and the second got the port and is waiting; Back calls it off too.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(std::net::TcpListener::bind("127.0.0.1:8888").is_err(), "second sign-in isn't listening");
+        cancel_browser_sign_in().await;
+        let second = tokio::time::timeout(Duration::from_secs(5), second).await.expect("second wait never ended");
+        assert!(second.unwrap().unwrap_err().to_string().starts_with(SIGN_IN_CANCELLED));
+        assert!(std::net::TcpListener::bind("127.0.0.1:8888").is_ok(), "port still held");
+    }
 }

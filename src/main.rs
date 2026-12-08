@@ -847,6 +847,13 @@ impl App {
                 }
                 return sign_in_task(self.client_id.clone(), Duration::from_secs(5));
             }
+            // A newer sign-in replaced this one (or setup went Back): nothing to show.
+            Msg::SignedIn(Err(e)) if e.starts_with(spotify::SIGN_IN_CANCELLED) => {
+                log::info!("an older browser sign-in was called off");
+                if self.api.is_none() && self.status == "Signing in…" {
+                    self.status.clear();
+                }
+            }
             Msg::SignedIn(Err(e)) => {
                 log::warn!("sign-in failed: {e}");
                 self.offline = false;
@@ -1810,12 +1817,18 @@ impl App {
             },
             M::Back => {
                 s.note.clear();
+                let leaving_sign_in = s.step == Step::SignIn;
                 s.step = match s.step {
                     Step::SpotifyApp => Step::Welcome,
                     Step::Soloist => Step::SpotifyApp,
                     Step::SignIn => Step::Soloist,
                     other => other,
                 };
+                if leaving_sign_in {
+                    // Leaving while the browser sign-in waits: call it off.
+                    s.busy = false;
+                    return Task::perform(spotify::cancel_browser_sign_in(), |_| Msg::Animate);
+                }
             }
             M::ClientIdInput(v) => s.client_id = v.trim().to_string(),
             M::OpenUrl(url) => setup::open_url(url),
