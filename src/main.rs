@@ -175,6 +175,15 @@ enum Msg {
     ToggleLikeNow,
     /// Spotify answered a like/unlike: the song and whether it's now liked.
     LikeDone(Track, bool, Result<(), String>),
+    /// A playlist Spotify won't show us: its link-preview name/cover, and
+    /// whether Spotify says it's in your library.
+    HiddenPlaylist(String, Result<(Playlist, bool), String>),
+    /// Hidden playlists Spotify confirmed are in your library.
+    HiddenSaved(Result<Vec<Playlist>, String>),
+    /// The add-to-library button on an album or someone else's playlist page.
+    ToggleSaved(Source),
+    /// Spotify answered: the album/playlist and whether it's now in your library.
+    SavedDone(Source, bool, Result<(), String>),
     /// The + on a song row: pick a playlist for that song.
     OpenPicker(Source, usize),
     /// The player bar's +: pick a playlist for the current song.
@@ -433,6 +442,16 @@ struct App {
     /// What we last told MPRIS, so we only send real changes.
     mpris_sent: mpris::State,
     playlists: Vec<Playlist>,
+    /// Spotify's own playlists in your library (the Web API hides them), kept
+    /// by Undercurrent; also shown in `playlists`.
+    pinned: Vec<Playlist>,
+    /// Spotify playlists you removed here (Spotify itself won't let apps remove them).
+    unpinned: HashSet<String>,
+    /// Playlists Spotify hides from apps: name, cover and Play, but no songs.
+    hidden: HashSet<String>,
+    /// Those whose songs we've pieced together from Soloist's queue, and
+    /// whether any were heard on shuffle (so the order isn't the playlist's).
+    queue_lists: HashMap<String, bool>,
     /// Your playlists plus any seen in search results, by id (for page titles and playing).
     known_playlists: HashMap<String, Playlist>,
     /// Pages visited; the last one is showing. Back pops it.
@@ -590,6 +609,11 @@ impl App {
         if let Some(lib) = cache::load() {
             // An expired cache comes back with only your searches: still load first.
             app.library_ready = !lib.playlists.is_empty() || lib.liked.is_some();
+            app.hidden = lib.pinned.iter().map(|p| p.id.clone()).collect();
+            app.pinned = lib.pinned;
+            app.unpinned = lib.unpinned.into_iter().collect();
+            app.hidden.extend(lib.queue_lists.keys().cloned());
+            app.queue_lists = lib.queue_lists;
             app.set_playlists(lib.playlists);
             if let Some(liked) = lib.liked {
                 app.liked = liked.iter().map(|t| t.uri.clone()).collect();
@@ -1042,6 +1066,23 @@ impl App {
                             self.save_cache();
                         }
                     }
+                    Err(e) if matches!(source, Source::Playlist(_)) && (e.starts_with("404") || e.starts_with("403")) => {
+                        // Since Feb 2026 apps only get the songs of your own playlists
+                        // (403 for others'; Spotify's own are 404): show what we can.
+                        let (Source::Playlist(id), Some(api)) = (source, self.api.clone()) else { return Task::none() };
+                        self.pending.insert(View::Tracks(Source::Playlist(id.clone())));
+                        return Task::perform(
+                            {
+                                let id = id.clone();
+                                async move {
+                                    let p = api.playlist_info(&id).await.map_err(|e| format!("{e:#}"))?;
+                                    let saved = api.in_library(std::slice::from_ref(&p.uri)).await;
+                                    Ok((p, saved.is_ok_and(|f| f.first() == Some(&true))))
+                                }
+                            },
+                            move |r| Msg::HiddenPlaylist(id.clone(), r),
+                        );
+                    }
                     Err(e) => self.status = friendly("load the songs", &e),
                 }
             }
@@ -1111,6 +1152,11 @@ impl App {
             }
             Msg::SearchSubmit => {
                 let q = self.search_input.trim().to_string();
+                // A pasted Spotify link opens that page instead of searching.
+                if let Some(view) = view_for_link(&q) {
+                    self.search_input.clear();
+                    return self.navigate(view);
+                }
                 if !q.is_empty() {
                     self.recent_searches.retain(|s| !s.eq_ignore_ascii_case(&q));
                     self.recent_searches.insert(0, q.clone());
@@ -1140,7 +1186,7 @@ impl App {
                     MenuAction::AddToQueue(uri) => match &self.remote {
                         Some(r) => {
                             r.add_to_queue(&uri);
-                            r.get_queue(QUEUE_LEN);
+                            r.get_queue(QUEUE_LOOKAHEAD);
                             self.status = "Added to queue".into();
                         }
                         None => self.status = "Soloist isn't running, so there's no queue to add to".into(),
@@ -1178,6 +1224,51 @@ impl App {
                 // Undo what the button already showed.
                 self.mark_liked(&t, !liked);
                 self.status = friendly(if liked { "like it" } else { "unlike it" }, &e);
+            }
+            Msg::HiddenPlaylist(id, result) => {
+                let source = Source::Playlist(id.clone());
+                self.pending.remove(&View::Tracks(source.clone()));
+                match result {
+                    Ok((p, saved)) => {
+                        self.hidden.insert(id.clone());
+                        self.known_playlists.insert(id, p.clone());
+                        self.tracks.entry(source.clone()).or_default();
+                        self.fresh.insert(source);
+                        let spotify_made = p.owner_id == "spotify";
+                        if spotify_made && saved && !self.unpinned.contains(&p.id) && !self.pinned.iter().any(|x| x.id == p.id) {
+                            self.set_pinned(&p, true);
+                        }
+                        self.save_cache();
+                        return Task::batch([self.fetch_playlist_images(), self.fetch_row_thumbs()]);
+                    }
+                    Err(e) => {
+                        log::warn!("playlist preview: {e}");
+                        self.status = "Spotify couldn't find it".into();
+                    }
+                }
+            }
+            Msg::HiddenSaved(Ok(found)) => {
+                for p in &found {
+                    self.hidden.insert(p.id.clone());
+                    self.known_playlists.insert(p.id.clone(), p.clone());
+                    self.set_pinned(p, true);
+                }
+                if !found.is_empty() {
+                    log::info!("found {} Spotify playlists in your library", found.len());
+                    self.save_cache();
+                    return self.fetch_playlist_images();
+                }
+            }
+            Msg::HiddenSaved(Err(e)) => log::warn!("library check: {e}"),
+            Msg::ToggleSaved(source) => return self.toggle_saved(source),
+            Msg::SavedDone(source, saved, Ok(())) => {
+                self.status = if saved { "Added to Your Library" } else { "Removed from Your Library" }.into();
+                self.save_cache();
+                log::info!("{} {source:?}", if saved { "saved" } else { "unsaved" });
+            }
+            Msg::SavedDone(source, saved, Err(e)) => {
+                self.mark_saved(&source, !saved); // undo what the button already showed
+                self.status = friendly(if saved { "add it to your library" } else { "remove it from your library" }, &e);
             }
             Msg::OpenPicker(source, index) => {
                 if let Some(t) = self.tracks.get(&source).and_then(|l| l.get(index)).cloned() {
@@ -1270,10 +1361,28 @@ impl App {
                 self.pending.remove(&View::Home);
                 match result {
                     Ok(entries) => {
+                        // Spotify-made playlists you've played: is any of them saved?
+                        let spotify_made: Vec<Playlist> = entries
+                            .iter()
+                            .filter_map(|e| match e {
+                                HomeEntry::Item(i) if i.kind == HomeKind::Playlist && i.subtitle == "Playlist · Spotify" => {
+                                    Some(Playlist {
+                                        id: i.id.clone(),
+                                        name: i.name.clone(),
+                                        uri: i.uri.clone(),
+                                        owner: "Spotify".into(),
+                                        owner_id: "spotify".into(),
+                                        collaborative: false,
+                                        image_url: i.image_url.clone(),
+                                    })
+                                }
+                                _ => None,
+                            })
+                            .collect();
                         self.home_fresh = true;
                         self.set_home(entries);
                         self.save_cache();
-                        return self.fetch_home_images();
+                        return Task::batch([self.fetch_home_images(), self.check_hidden_saved(spotify_made)]);
                     }
                     Err(e) => self.status = friendly("load Home", &e),
                 }
@@ -1393,7 +1502,7 @@ impl App {
     fn on_soloist(&mut self, ev: soloist::Event) -> Task<Msg> {
         match ev {
             soloist::Event::Connected(remote) => {
-                remote.get_queue(QUEUE_LEN);
+                remote.get_queue(QUEUE_LOOKAHEAD);
                 self.remote = Some(remote);
                 self.soloist_down_since = None;
                 // (Re)read the expiry: this may be a newly installed Soloist.
@@ -1424,14 +1533,18 @@ impl App {
                         self.soloist_logged_in = false;
                     }
                     Some("queue_changed") => {
-                        self.queue = v["upcoming"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(QueueEntry::parse)
-                            .collect();
+                        let upcoming: Vec<Value> = v["upcoming"].as_array().cloned().unwrap_or_default();
+                        self.queue = upcoming.iter().take(QUEUE_LEN as usize).filter_map(QueueEntry::parse).collect();
                         let urls = self.queue.iter().filter_map(|q| q.cover.clone()).collect();
-                        return self.fetch_images(urls);
+                        // The rest of the playlist, in order: all apps get for others' playlists.
+                        let ahead: Vec<Track> = upcoming
+                            .iter()
+                            .take_while(|e| e["source"] != "autoplay")
+                            .filter(|e| e["source"] == "context")
+                            .filter_map(|e| track_from_queue(&e["item"]))
+                            .collect();
+                        let learned = self.learn_from_queue(ahead);
+                        return Task::batch([self.fetch_images(urls), learned]);
                     }
                     _ => self.now.apply(&v),
                 }
@@ -1457,7 +1570,7 @@ impl App {
                 if self.now.uri != self.queue_for {
                     self.queue_for = self.now.uri.clone();
                     if let Some(r) = &self.remote {
-                        r.get_queue(QUEUE_LEN);
+                        r.get_queue(QUEUE_LOOKAHEAD);
                     }
                     tasks.push(self.fetch_images(self.now.cover_large.clone().into_iter().collect()));
                     if let Some(url) = self.now.cover_small.clone() {
@@ -1795,9 +1908,72 @@ impl App {
         self.mark_liked(&t, like);
         let uri = t.uri.clone();
         Task::perform(
-            async move { api.set_liked(&uri, like).await.map_err(|e| format!("{e:#}")) },
+            async move { api.set_saved(&uri, like).await.map_err(|e| format!("{e:#}")) },
             move |r| Msg::LikeDone(t.clone(), like, r),
         )
+    }
+
+    /// Whether an album or playlist page's subject is in your library, or None
+    /// where there's no add-to-library button (your own playlists, other pages).
+    fn saved_state(&self, source: &Source) -> Option<bool> {
+        match source {
+            Source::Album(id) => Some(self.saved_albums.iter().any(|a| a.id == *id)),
+            Source::Playlist(id) => {
+                let p = self.known_playlists.get(id)?;
+                let mine = self.user_id.as_ref().is_some_and(|me| *me == p.owner_id);
+                (!mine).then(|| self.playlists.iter().any(|x| x.id == *id))
+            }
+            _ => None,
+        }
+    }
+
+    fn toggle_saved(&mut self, source: Source) -> Task<Msg> {
+        let Some(api) = self.api.clone() else { return Task::none() };
+        let Some(saved) = self.saved_state(&source) else { return Task::none() };
+        let uri = match &source {
+            Source::Album(id) => self.albums.get(id).map(|a| a.summary.uri.clone()),
+            Source::Playlist(id) => self.known_playlists.get(id).map(|p| p.uri.clone()),
+            _ => None,
+        };
+        let Some(uri) = uri else { return Task::none() };
+        let save = !saved;
+        if let Source::Playlist(id) = &source
+            && self.known_playlists.get(id).is_some_and(|p| p.owner_id == "spotify")
+        {
+            // Spotify won't let apps save or remove its own playlists (it
+            // answers 500), so these live in Undercurrent's sidebar only.
+            if let Some(p) = self.known_playlists.get(id).cloned() {
+                self.set_pinned(&p, save);
+                self.save_cache();
+                self.status = if save { "Added to Your Library in Undercurrent" } else { "Removed from Your Library in Undercurrent" }.into();
+            }
+            return Task::none();
+        }
+        self.mark_saved(&source, save);
+        Task::perform(
+            async move { api.set_saved(&uri, save).await.map_err(|e| format!("{e:#}")) },
+            move |r| Msg::SavedDone(source.clone(), save, r),
+        )
+    }
+
+    /// Show an album or playlist as in your library or not (the sidebar list).
+    /// Newly saved ones go to the top, as in Spotify's Recents order.
+    fn mark_saved(&mut self, source: &Source, saved: bool) {
+        match source {
+            Source::Album(id) => {
+                self.saved_albums.retain(|a| a.id != *id);
+                if saved && let Some(a) = self.albums.get(id) {
+                    self.saved_albums.insert(0, a.summary.clone());
+                }
+            }
+            Source::Playlist(id) => {
+                self.playlists.retain(|p| p.id != *id);
+                if saved && let Some(p) = self.known_playlists.get(id) {
+                    self.playlists.insert(0, p.clone());
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Show a song as liked or not, in the ♥ set and the Liked Songs list.
@@ -2189,11 +2365,94 @@ impl App {
         Task::batch(tasks)
     }
 
-    fn set_playlists(&mut self, playlists: Vec<Playlist>) {
+    /// Your playlists from Spotify, plus the Spotify-made ones Undercurrent keeps.
+    fn set_playlists(&mut self, mut playlists: Vec<Playlist>) {
+        for p in &self.pinned {
+            if !playlists.iter().any(|x| x.id == p.id) {
+                playlists.push(p.clone());
+            }
+        }
         for p in &playlists {
             self.known_playlists.insert(p.id.clone(), p.clone());
         }
         self.playlists = playlists;
+    }
+
+    /// Put a Spotify-made playlist in the sidebar (or take it out), and remember it.
+    fn set_pinned(&mut self, p: &Playlist, pinned: bool) {
+        self.pinned.retain(|x| x.id != p.id);
+        self.playlists.retain(|x| x.id != p.id);
+        if pinned {
+            self.unpinned.remove(&p.id);
+            self.pinned.insert(0, p.clone());
+            self.playlists.insert(0, p.clone());
+        } else {
+            self.unpinned.insert(p.id.clone());
+        }
+    }
+
+    /// Is this a playlist whose songs Spotify won't show us? Since Feb 2026
+    /// that's every playlist that isn't yours (or collaborative).
+    fn is_blocked_playlist(&self, id: &str) -> bool {
+        if self.hidden.contains(id) {
+            return true;
+        }
+        let Some(me) = &self.user_id else { return false };
+        match self.known_playlists.get(id) {
+            Some(p) => !p.collaborative && !p.owner_id.is_empty() && p.owner_id != *me,
+            // Your own playlists all come from /me/playlists; an unknown one isn't yours.
+            None => self.library_ready,
+        }
+    }
+
+    /// While a playlist we can't list is playing, Soloist's queue shows what's
+    /// coming up from it: stitch that into the playlist's song list and keep it.
+    fn learn_from_queue(&mut self, ahead: Vec<Track>) -> Task<Msg> {
+        let n = &self.now;
+        let Some(id) = n.context_uri.strip_prefix("spotify:playlist:").map(str::to_string) else { return Task::none() };
+        if n.context_uri == DJ_URI || !self.is_blocked_playlist(&id) {
+            return Task::none();
+        }
+        let mut window: Vec<Track> = self.now_track().into_iter().collect();
+        window.extend(ahead);
+        if window.is_empty() {
+            return Task::none();
+        }
+        let shuffled = self.now.shuffle;
+        let source = Source::Playlist(id.clone());
+        let known = self.tracks.get(&source).cloned().unwrap_or_default();
+        let merged = merge_seen(&known, &window, shuffled);
+        let was_shuffled = self.queue_lists.get(&id).copied().unwrap_or(false);
+        self.queue_lists.insert(id.clone(), shuffled || (was_shuffled && !known.is_empty()));
+        self.hidden.insert(id);
+        if merged.iter().map(|t| &t.uri).eq(known.iter().map(|t| &t.uri)) {
+            return Task::none();
+        }
+        let showing = *self.current() == View::Tracks(source.clone());
+        self.tracks.insert(source, merged);
+        self.save_cache();
+        if showing { self.fetch_row_thumbs() } else { Task::none() }
+    }
+
+    /// Ask Spotify which of the hidden playlists we've come across are in your
+    /// library (it will say, though it won't list them), to fill the sidebar.
+    fn check_hidden_saved(&self, candidates: Vec<Playlist>) -> Task<Msg> {
+        let Some(api) = self.api.clone() else { return Task::none() };
+        let candidates: Vec<Playlist> = candidates
+            .into_iter()
+            .filter(|p| !self.unpinned.contains(&p.id) && !self.pinned.iter().any(|x| x.id == p.id))
+            .collect();
+        if candidates.is_empty() {
+            return Task::none();
+        }
+        Task::perform(
+            async move {
+                let uris: Vec<String> = candidates.iter().map(|p| p.uri.clone()).collect();
+                let flags = api.in_library(&uris).await.map_err(|e| format!("{e:#}"))?;
+                Ok(candidates.into_iter().zip(flags).filter(|(_, saved)| *saved).map(|(p, _)| p).collect())
+            },
+            Msg::HiddenSaved,
+        )
     }
 
     fn save_cache(&self) {
@@ -2204,6 +2463,9 @@ impl App {
             played: self.played.clone(),
             searches: self.recent_searches.clone(),
             albums: self.saved_albums.clone(),
+            pinned: self.pinned.clone(),
+            unpinned: self.unpinned.iter().cloned().collect(),
+            queue_lists: self.queue_lists.clone(),
             latest: self.latest.clone(),
             latest_at: self.latest_at,
             ..Default::default()
@@ -2899,7 +3161,8 @@ impl App {
         // otherwise, with shuffle on, Spotify would start anywhere.
         let first_song = match view {
             View::Tracks(s @ (Source::Album(_) | Source::Playlist(_)))
-                if self.tracks.get(s).is_some_and(|t| !t.is_empty()) =>
+                if self.tracks.get(s).is_some_and(|t| !t.is_empty())
+                    && !matches!(s, Source::Playlist(id) if self.hidden.contains(id)) =>
             {
                 Some(Msg::PlayTrack(s.clone(), 0))
             }
@@ -2924,8 +3187,18 @@ impl App {
             View::Tracks(Source::Playlist(id)) => {
                 let p = self.known_playlists.get(id);
                 let owner = p.map(|p| p.owner.clone()).unwrap_or_default();
-                let mut sub = self.count_label(&Source::Playlist(id.clone()));
-                if !owner.is_empty() {
+                let mut sub = if self.hidden.contains(id) {
+                    match self.tracks.get(&Source::Playlist(id.clone())).map_or(0, Vec::len) {
+                        0 => String::new(),
+                        1 => "1 song so far".into(),
+                        n => format!("{n} songs so far"),
+                    }
+                } else {
+                    self.count_label(&Source::Playlist(id.clone()))
+                };
+                if !owner.is_empty() && sub.is_empty() {
+                    sub = format!("Playlist · {owner}");
+                } else if !owner.is_empty() {
                     sub = format!("Playlist · {owner} · {sub}");
                 }
                 (
@@ -2986,18 +3259,33 @@ impl App {
             if let Some(uri) = play {
                 // Spotify's terms want its content attributed and linked back:
                 // a small Spotify icon beside Play opens the page in Spotify.
-                let mut actions = row![play_btn(uri.clone())].spacing(12).align_y(Alignment::Center);
-                if let Some(url) = open_spotify_url(&uri) {
-                    let link = round_icon_button(&ICONS.spotify, 21.0, c.fg, Some(Msg::OpenUrl(url)), &c);
-                    actions = actions.push(iced::widget::tooltip(
-                        link,
-                        container(text("Open in Spotify").size(12)).padding([4, 8]).style(move |_| container::Style {
+                let tip = |b: Element<'static, Msg>, label: &'static str| {
+                    iced::widget::tooltip(
+                        b,
+                        container(text(label).size(12)).padding([4, 8]).style(move |_| container::Style {
                             background: Some(c.surface.into()),
                             border: iced::Border { radius: 6.0.into(), width: 1.0, color: Color { a: 0.15, ..c.fg } },
                             ..container::Style::default()
                         }),
                         iced::widget::tooltip::Position::Bottom,
-                    ));
+                    )
+                };
+                let mut actions = row![play_btn(uri.clone())].spacing(12).align_y(Alignment::Center);
+                // Add to / remove from your library, like Spotify's circled + and tick.
+                if let View::Tracks(source) = view
+                    && let Some(saved) = self.saved_state(source)
+                {
+                    let msg = Some(Msg::ToggleSaved(source.clone()));
+                    let (btn, label) = if saved {
+                        (round_icon_button(&ICONS.check_circle, 26.0, c.accent, msg, &c), "Remove from Your Library")
+                    } else {
+                        (round_icon_button(&ICONS.plus, 26.0, c.fg_dim, msg, &c), "Add to Your Library")
+                    };
+                    actions = actions.push(tip(btn, label));
+                }
+                if let Some(url) = open_spotify_url(&uri) {
+                    let link = round_icon_button(&ICONS.spotify, 21.0, c.fg, Some(Msg::OpenUrl(url)), &c);
+                    actions = actions.push(tip(link, "Open in Spotify"));
                 }
                 col = col.push(space().height(4)).push(actions);
             }
@@ -3037,6 +3325,22 @@ impl App {
             ),
             View::Tracks(source) => {
                 let list: Element<'_, Msg> = match self.tracks.get(source) {
+                    Some(tracks) if matches!(source, Source::Playlist(id) if self.hidden.contains(id)) => {
+                        let Source::Playlist(id) = source else { unreachable!() };
+                        let note = if tracks.is_empty() {
+                            "Press Play to see the songs. Spotify only shows apps like Undercurrent the songs in your own playlists, so they're filled in from what's coming up while it plays."
+                        } else if self.queue_lists.get(id).copied().unwrap_or(false) {
+                            "Filled in from what came up while it played, partly on shuffle, so the order may not match and songs may be missing."
+                        } else {
+                            "Filled in from what came up while it played, so songs may be missing. Spotify only shows apps the songs in your own playlists."
+                        };
+                        let note = container(dim(note.into(), c)).center_x(Length::Fill);
+                        if tracks.is_empty() {
+                            note.into()
+                        } else {
+                            column![note, self.track_list(source, tracks)].spacing(12).into()
+                        }
+                    }
                     Some(tracks) => self.track_list(source, tracks),
                     None if loading => dim("Loading…".into(), c),
                     None => dim(String::new(), c),
@@ -4334,13 +4638,30 @@ const TILE_MIN_W: f32 = 210.0;
 const CARD: f32 = 150.0;
 
 fn playlist_item(p: &Playlist) -> HomeItem {
-    HomeItem {
-        kind: HomeKind::Playlist,
-        id: p.id.clone(),
-        name: p.name.clone(),
-        subtitle: if p.owner.is_empty() { "Playlist".into() } else { format!("Playlist · {}", p.owner) },
-        uri: p.uri.clone(),
-        image_url: p.image_url.clone(),
+    spotify::playlist_home_item(p)
+}
+
+/// The page for a Spotify link (open.spotify.com/…, with or without
+/// /intl-xx/ or ?si=…) or URI (spotify:playlist:…): playlists, albums, artists.
+fn view_for_link(s: &str) -> Option<View> {
+    let s = s.trim();
+    let (kind, id) = if let Some(rest) = s.strip_prefix("spotify:") {
+        rest.split_once(':')?
+    } else {
+        let path = s.strip_prefix("https://").or_else(|| s.strip_prefix("http://")).unwrap_or(s);
+        let path = path.strip_prefix("open.spotify.com/")?;
+        let path = path.split(['?', '#']).next()?;
+        let mut parts = path.split('/').filter(|p| !p.is_empty() && !p.starts_with("intl-"));
+        (parts.next()?, parts.next()?)
+    };
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    match kind {
+        "playlist" => Some(View::Tracks(Source::Playlist(id.into()))),
+        "album" => Some(View::Tracks(Source::Album(id.into()))),
+        "artist" => Some(View::Artist(id.into())),
+        _ => None,
     }
 }
 
@@ -4439,6 +4760,9 @@ const PANEL_W: f32 = 340.0;
 /// Panel cover: the panel width minus its padding.
 const PANEL_COVER: f32 = PANEL_W - 32.0;
 const QUEUE_LEN: u32 = 20;
+/// How far ahead Soloist will tell us (it stops at 80): enough to fill in the
+/// songs of a playlist Spotify won't list for apps.
+const QUEUE_LOOKAHEAD: u32 = 80;
 /// How long the panel colour takes to fade to a new song's.
 const TINT_FADE_MS: u64 = 700;
 
@@ -4474,6 +4798,65 @@ impl QueueEntry {
 
 /// A cover URL of the given size ("small" 64, "default" 300, "large" 640)
 /// from a Soloist item, falling back to the first one.
+/// A song from Soloist's queue, in the same shape as the Web API's.
+fn track_from_queue(item: &Value) -> Option<Track> {
+    let uri = item["uri"].as_str().filter(|u| u.starts_with("spotify:track:"))?;
+    let deco = &item["decorations"];
+    let artist_refs: Vec<Ref> = deco["creators"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| {
+            let e = &a["entity"];
+            Some(Ref {
+                id: e["uri"].as_str()?.rsplit(':').next()?.to_string(),
+                name: e["decorations"]["identity"]["name"].as_str()?.to_string(),
+            })
+        })
+        .collect();
+    let album = &deco["parent"]["entity"];
+    Some(Track {
+        uri: uri.to_string(),
+        name: deco["identity"]["name"].as_str()?.to_string(),
+        artists: artist_refs.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", "),
+        album: album["uri"].as_str().and_then(|u| u.strip_prefix("spotify:album:")).map(|id| Ref {
+            id: id.to_string(),
+            name: album["decorations"]["identity"]["name"].as_str().unwrap_or_default().to_string(),
+        }),
+        artist_refs,
+        image_url: cover_of(item, "default"),
+        duration_ms: deco["playback"]["duration_ms"].as_u64().unwrap_or(0),
+    })
+}
+
+/// Fold a run of songs just seen playing (the current one and what's next)
+/// into what we already knew of a playlist. In order: the run replaces the
+/// matching stretch, so songs before and after it are kept. On shuffle the
+/// order means nothing, so new songs just go on the end.
+fn merge_seen(known: &[Track], run: &[Track], shuffled: bool) -> Vec<Track> {
+    let mut out: Vec<Track> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |t: &Track, out: &mut Vec<Track>| {
+        if seen.insert(t.uri.clone()) {
+            out.push(t.clone());
+        }
+    };
+    // Line up on the first song of the run we already know.
+    let start = (!shuffled).then(|| run.iter().find_map(|r| known.iter().position(|t| t.uri == r.uri))).flatten();
+    match start {
+        Some(i) => {
+            known[..i].iter().for_each(|t| push(t, &mut out));
+            run.iter().for_each(|t| push(t, &mut out));
+            known[i..].iter().for_each(|t| push(t, &mut out));
+        }
+        None => {
+            known.iter().for_each(|t| push(t, &mut out));
+            run.iter().for_each(|t| push(t, &mut out));
+        }
+    }
+    out
+}
+
 fn cover_of(item: &Value, size: &str) -> Option<String> {
     let covers = item["decorations"]["visual_identity"]["cover"].as_array()?;
     covers
@@ -4622,4 +5005,54 @@ fn page_scroll<'a>(content: impl Into<Element<'a, Msg>>) -> Element<'a, Msg> {
     scrollable(container(content).padding(Padding { right: PAGE_PAD, ..Padding::ZERO }))
         .height(Length::Fill)
         .into()
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+
+    #[test]
+    fn pasted_links_open_pages() {
+        let drake = Some(View::Tracks(Source::Playlist("37i9dQZF1DX7QOv5kjbU68".into())));
+        assert_eq!(view_for_link("https://open.spotify.com/playlist/37i9dQZF1DX7QOv5kjbU68?si=abc123"), drake);
+        assert_eq!(view_for_link("  open.spotify.com/intl-de/playlist/37i9dQZF1DX7QOv5kjbU68 "), drake);
+        assert_eq!(view_for_link("spotify:playlist:37i9dQZF1DX7QOv5kjbU68"), drake);
+        assert_eq!(view_for_link("https://open.spotify.com/album/abc"), Some(View::Tracks(Source::Album("abc".into()))));
+        assert_eq!(view_for_link("https://open.spotify.com/artist/xyz"), Some(View::Artist("xyz".into())));
+        assert_eq!(view_for_link("drake"), None);
+        assert_eq!(view_for_link("https://open.spotify.com/track/abc"), None);
+        assert_eq!(view_for_link("https://example.com/playlist/abc"), None);
+    }
+
+    fn songs(names: &str) -> Vec<Track> {
+        names
+            .chars()
+            .map(|c| Track {
+                uri: format!("spotify:track:{c}"),
+                name: c.to_string(),
+                artists: String::new(),
+                artist_refs: vec![],
+                album: None,
+                image_url: None,
+                duration_ms: 0,
+            })
+            .collect()
+    }
+
+    fn names(t: &[Track]) -> String {
+        t.iter().map(|t| t.name.as_str()).collect()
+    }
+
+    #[test]
+    fn queue_runs_stitch_into_a_playlist() {
+        // First play from the top, then later listening reaches further.
+        assert_eq!(names(&merge_seen(&[], &songs("abcd"), false)), "abcd");
+        assert_eq!(names(&merge_seen(&songs("abcd"), &songs("cdef"), false)), "abcdef");
+        // Started in the middle, then from the top: earlier songs slot in front.
+        assert_eq!(names(&merge_seen(&songs("cdef"), &songs("abc"), false)), "abcdef");
+        // Repeat wraps around to the start: no duplicates.
+        assert_eq!(names(&merge_seen(&songs("abcdef"), &songs("efab"), false)), "abcdef");
+        // Shuffle: new songs only get added.
+        assert_eq!(names(&merge_seen(&songs("abc"), &songs("dbx"), true)), "abcdx");
+    }
 }
