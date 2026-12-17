@@ -66,6 +66,11 @@ fn soloist_command(bin: &std::path::Path, name: &str) -> String {
 /// up by an older version), set it up again with the right one and restart it.
 pub async fn sync_device_name() {
     let name = device_name();
+    // Windows: the login item must also be the current kind (Undercurrent
+    // starting Soloist hidden, not soloist.exe in a console window).
+    #[cfg(windows)]
+    let current = autostart_command().is_some_and(|c| c == login_command(&name));
+    #[cfg(not(windows))]
     let current = autostart_command().is_some_and(|c| {
         c.contains(&format!("\"{name}\"")) || c.contains(&format!("<string>{}</string>", xml_escape(&name)))
     });
@@ -93,6 +98,7 @@ fn autostart_command() -> Option<String> {
     std::fs::read_to_string(unit_path()?).ok()?.lines().find_map(|l| l.strip_prefix("ExecStart=").map(str::to_string))
 }
 
+#[cfg(not(windows))]
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
@@ -304,7 +310,7 @@ fn start_soloist_windows(bin: &std::path::Path) -> Result<String, String> {
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(RUN_KEY).map_err(|e| e.to_string())?;
     let name = device_name();
-    key.set_value("Soloist", &soloist_command(bin, &name))
+    key.set_value("Soloist", &login_command(&name))
         .map_err(|e| format!("couldn't add Soloist to startup: {e}"))?;
     // Stop an old copy that's stuck, then start a fresh one.
     let _ = std::process::Command::new("taskkill")
@@ -319,6 +325,113 @@ fn start_soloist_windows(bin: &std::path::Path) -> Result<String, String> {
         .spawn()
         .map_err(|e| format!("couldn't start {}: {e}", bin.display()))?;
     Ok("Soloist is starting…".into())
+}
+
+/// Windows: the login item. Undercurrent itself, started with
+/// `--start-soloist`, launches Soloist exactly as the Start Soloist button
+/// does: no console window, and retried if it can't start yet at login (see
+/// `run_at_login`). Running soloist.exe straight from the Run key opened a
+/// console window, and closing it (or Soloist failing early) left no player.
+#[cfg(windows)]
+fn login_command(name: &str) -> String {
+    // The installed copy, so a dev build doesn't put itself in the login items.
+    let installed = dirs::data_local_dir().map(|d| d.join("Undercurrent").join("undercurrent.exe"));
+    let exe = installed
+        .filter(|p| p.is_file())
+        .or_else(|| std::env::current_exe().ok())
+        .unwrap_or_else(|| PathBuf::from("undercurrent.exe"));
+    format!("\"{}\" --start-soloist --device-name \"{name}\"", exe.display())
+}
+
+/// Windows, `undercurrent.exe --start-soloist` at login: start Soloist hidden
+/// and stay until it's listening, trying again a few times if it quits early
+/// (at login the network often isn't up yet). Soloist's output goes to
+/// soloist.log in Undercurrent's config folder.
+#[cfg(windows)]
+pub fn run_at_login() {
+    use std::{net::TcpStream, os::windows::process::CommandExt, time::Duration};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    let args: Vec<String> = std::env::args().collect();
+    let name = args
+        .iter()
+        .position(|a| a == "--device-name")
+        .and_then(|i| args.get(i + 1))
+        .map(|n| clean_device_name(n))
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(device_name);
+    let addr: std::net::SocketAddr = SOLOIST_ARGS
+        .split_whitespace()
+        .skip_while(|a| *a != "--ws")
+        .nth(1)
+        .and_then(|a| a.parse().ok())
+        .unwrap_or_else(|| ([127, 0, 0, 1], 24879).into());
+    let listening = || TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok();
+    let log_path = config_path().ok().and_then(|p| p.parent().map(|d| d.join("soloist.log")));
+    let note = |msg: &str| {
+        if let Some(p) = &log_path {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+                let _ = writeln!(f, "[{}] undercurrent: {msg}", chrono::Local::now().format("%F %T"));
+            }
+        }
+    };
+    if let Some(p) = &log_path {
+        let _ = std::fs::write(p, ""); // a fresh log each login
+    }
+    let Some(bin) = find_soloist() else {
+        note("couldn't find soloist.exe; start it from Undercurrent's setup");
+        return;
+    };
+    for attempt in 1..=6 {
+        if listening() {
+            note("Soloist is running");
+            return;
+        }
+        let output = || {
+            log_path
+                .as_ref()
+                .and_then(|p| std::fs::OpenOptions::new().append(true).open(p).ok())
+                .map(std::process::Stdio::from)
+                .unwrap_or_else(std::process::Stdio::null)
+        };
+        note(&format!("starting {} (try {attempt})", bin.display()));
+        let mut child = match std::process::Command::new(&bin)
+            .arg("--device-name")
+            .arg(&name)
+            .args(SOLOIST_ARGS.split_whitespace())
+            .stdin(std::process::Stdio::null())
+            .stdout(output())
+            .stderr(output())
+            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                note(&format!("couldn't start it: {e}"));
+                return;
+            }
+        };
+        // Up to 30 s for it to start listening; if it quits, wait and retry.
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_secs(1));
+            if listening() {
+                note("Soloist is running");
+                return;
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                note(&format!("Soloist quit ({status}); trying again shortly"));
+                break;
+            }
+        }
+        if matches!(child.try_wait(), Ok(None)) {
+            // Still running but not listening yet: leave it be, it may get there.
+            note("Soloist is still starting; leaving it running");
+            return;
+        }
+        std::thread::sleep(Duration::from_secs(10));
+    }
+    note("gave up after 6 tries; press Start Soloist in Undercurrent");
 }
 
 fn unit_path() -> Option<PathBuf> {
