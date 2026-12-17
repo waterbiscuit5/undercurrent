@@ -62,6 +62,13 @@ fn platform_window() -> iced::window::settings::PlatformSpecific {
 pub const UI_FONT: Font = Font::with_name("Figtree");
 
 fn main() -> iced::Result {
+    // Windows login item: start Soloist hidden, then exit without a window.
+    #[cfg(windows)]
+    if std::env::args().any(|a| a == "--start-soloist") {
+        setup::run_at_login();
+        return Ok(());
+    }
+
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("undercurrent=info"))
         .init();
 
