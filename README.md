@@ -64,7 +64,8 @@ It takes about five minutes:
    Soloist API key, and Undercurrent starts Soloist for you.
 3. **Link Soloist** to your account once: open Spotify on your phone or
    computer (same Wi-Fi), open the devices list and pick
-   **Undercurrent (your computer's name)**.
+   **Undercurrent (your computer's name)**. Not in the list? Your computer's
+   [firewall](#good-to-know) may be blocking your phone.
 4. **Sign in** in your browser. After that it remembers you.
 
 Soloist builds stop working 90 days after they're built. Undercurrent warns you
@@ -120,6 +121,25 @@ running.
   row can still get some features blocked for a few hours.
 - On the [Noctalia](https://github.com/noctalia-dev/noctalia) desktop it follows
   your wallpaper's colors.
+- Undercurrent not showing up on your phone while linking? A firewall on your
+  computer may be blocking it. Soloist picks a new port each time it starts, so
+  allow your phone's IP address (it's in the phone's Wi-Fi settings) rather than
+  a port. On Linux with ufw, for a phone at `192.168.1.50`:
+
+  ```sh
+  sudo ufw allow from 192.168.1.50 to any proto tcp
+  # once it's linked, close it again:
+  sudo ufw delete allow from 192.168.1.50 to any proto tcp
+  ```
+
+  With firewalld, this lasts until the next reload or restart:
+
+  ```sh
+  sudo firewall-cmd --add-rich-rule='rule family="ipv4" source address="192.168.1.50" accept'
+  ```
+
+  On Windows, allow Soloist through Windows Firewall on private networks. On a
+  Mac, allow incoming connections for it in System Settings > Network > Firewall.
 - Stuck at the Soloist step after downloading the wrong build (arm64 instead of
   x86_64)? Version 0.1.1 and later sort that out by themselves. On 0.1.0 (Linux), remove the
   wrong copy, then reopen Undercurrent with the right download in Downloads:

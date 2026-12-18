@@ -1200,6 +1200,19 @@ fn soloist<'a>(s: &'a Setup, c: Colors, running: bool) -> Element<'a, Msg> {
             .spacing(12)
             .align_y(Alignment::Center),
         );
+        // Discovery can work while the firewall drops the connection that follows,
+        // on a port Soloist picks anew each start.
+        let firewall = if cfg!(windows) {
+            "Still nothing? A firewall may be blocking your phone: allow Soloist through \
+             Windows Firewall on private networks."
+        } else if cfg!(target_os = "macos") {
+            "Still nothing? A firewall may be blocking your phone: allow incoming connections \
+             for Soloist in System Settings > Network > Firewall."
+        } else {
+            "Still nothing? A firewall (ufw, firewalld) may be blocking your phone. The README's \
+             \"Good to know\" section has the commands to let it through."
+        };
+        list = list.push(text(firewall).size(12).color(c.fg_dim).width(Length::Fill));
     }
 
     column![
