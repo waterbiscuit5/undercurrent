@@ -109,7 +109,10 @@ running.
 
 - Spotify's Web API no longer gives apps like this recommendations, editorial
   playlists or Made For You mixes, so Home is built from your own listening
-  instead.
+  instead. Spotify's song radio still works, though: a song you play from
+  search or from Home's song rows (On repeat, Forgotten favorites, More
+  like …) is followed by Spotify's own autoplay picks rather than the rest of
+  the list. **Start radio** in any song's right-click menu does the same.
 - Spotify only shows apps like this the songs in **your own** playlists. Other
   people's playlists and Spotify's own ("This Is …", mixes, editorial ones)
   open with their cover and a Play button, and their songs fill in from what's

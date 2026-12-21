@@ -130,10 +130,12 @@ enum View {
 enum MenuAction {
     Play(Source, usize),
     AddToQueue(String), // track uri
+    /// Play just this song and let Spotify's autoplay follow it (track uri).
+    StartRadio(String),
     Go(View),
     CopyLink(String), // track uri
     /// Open the playlist picker for the menu's song.
-    AddToPlaylist(Source, usize),
+    AddToPlaylist(Track),
     /// Take the song out of the playlist it's being shown in (playlist id).
     RemoveFromPlaylist(String, Track),
 }
@@ -144,10 +146,19 @@ struct Picker {
     at: Point,
 }
 
+/// Lists whose songs play as song radio (the song, then Spotify's autoplay)
+/// rather than continuing through the list: search results and Home's song
+/// rows (On repeat, Forgotten favorites, More like …).
+fn plays_as_radio(source: &Source) -> bool {
+    matches!(source, Source::Search(_) | Source::Mix(_))
+}
+
 /// An open right-click menu: the song it's for and where it was opened.
 struct Menu {
-    source: Source,
-    index: usize,
+    track: Track,
+    /// The list and position it was opened from; None for the now-playing
+    /// cover, which has no list to play from.
+    from: Option<(Source, usize)>,
     at: Point,
 }
 
@@ -174,6 +185,8 @@ enum Msg {
     Key(keyboard::Event),
     /// Right-clicked a song: open the menu for it at the cursor.
     OpenMenu(Source, usize),
+    /// Right-click on the now-playing cover.
+    OpenNowMenu,
     CloseMenu,
     /// A menu choice (the menu closes after any of these).
     MenuAction(MenuAction),
@@ -314,6 +327,22 @@ struct NowPlaying {
 }
 
 impl NowPlaying {
+    /// The playing song as a `Track`, for the song menu.
+    fn as_track(&self) -> Option<Track> {
+        if !self.uri.starts_with("spotify:track:") {
+            return None;
+        }
+        Some(Track {
+            uri: self.uri.clone(),
+            name: self.title.clone(),
+            artists: self.artists.clone(),
+            artist_refs: self.artist_refs.clone(),
+            album: self.album_id.clone().map(|id| Ref { id, name: self.album.clone() }),
+            image_url: self.cover_url.clone(),
+            duration_ms: self.duration_ms,
+        })
+    }
+
     /// Soloist sends full snapshots and small per-field updates; take whatever
     /// fields this message has.
     fn apply(&mut self, ev: &Value) {
@@ -1185,7 +1214,14 @@ impl App {
             }
             Msg::Key(ev) => return self.on_key(ev),
             Msg::OpenMenu(source, index) => {
-                self.menu = Some(Menu { source, index, at: cursor_position() });
+                if let Some(track) = self.tracks.get(&source).and_then(|l| l.get(index)).cloned() {
+                    self.menu = Some(Menu { track, from: Some((source, index)), at: cursor_position() });
+                }
+            }
+            Msg::OpenNowMenu => {
+                if let Some(track) = self.now.as_track() {
+                    self.menu = Some(Menu { track, from: None, at: cursor_position() });
+                }
             }
             Msg::CloseMenu => self.menu = None,
             Msg::MenuAction(action) => {
@@ -1200,12 +1236,9 @@ impl App {
                         }
                         None => self.status = "Soloist isn't running, so there's no queue to add to".into(),
                     },
+                    MenuAction::StartRadio(uri) => return self.start_radio(uri),
                     MenuAction::Go(view) => return self.navigate(view),
-                    MenuAction::AddToPlaylist(source, index) => {
-                        if let Some(t) = self.tracks.get(&source).and_then(|l| l.get(index)).cloned() {
-                            return self.open_picker(t);
-                        }
-                    }
+                    MenuAction::AddToPlaylist(t) => return self.open_picker(t),
                     MenuAction::RemoveFromPlaylist(id, t) => return self.edit_playlist(id, t, false),
                     MenuAction::CopyLink(uri) => {
                         let id = uri.rsplit(':').next().unwrap_or_default();
@@ -2543,6 +2576,22 @@ impl App {
         Task::none()
     }
 
+    /// Song radio: play just this song through Soloist, which then keeps going
+    /// with Spotify's autoplay (similar songs). The Web API has no
+    /// recommendations for apps like this, but Soloist's autoplay is Spotify's own.
+    fn start_radio(&mut self, track_uri: String) -> Task<Msg> {
+        match &self.remote {
+            Some(r) => {
+                r.play_uri(&track_uri);
+                Task::none()
+            }
+            None => {
+                self.status = "Soloist isn't running, so nothing can play".into();
+                Task::none()
+            }
+        }
+    }
+
     /// Play a clicked track and keep going through its playlist (or Liked Songs).
     fn play_track(&mut self, source: Source, index: usize) -> Task<Msg> {
         let Some(tracks) = self.tracks.get(&source) else {
@@ -2567,10 +2616,13 @@ impl App {
                 },
                 None => PlayRequest::Tracks(vec![track_uri.clone()]),
             },
+            // Search results and Home's song rows play as song radio:
+            // Spotify's own recommendations after it, not the rest of the list.
+            s if plays_as_radio(s) => return self.start_radio(track_uri),
             // No context URI for these; hand over the list from here (up to 100).
             Source::Liked
-            | Source::Search(_)
             | Source::ArtistLiked(_)
+            | Source::Search(_)
             | Source::ArtistPopular(_)
             | Source::Mix(_) => {
                 PlayRequest::Tracks(tracks.iter().skip(index).take(100).map(|t| t.uri.clone()).collect())
@@ -2623,10 +2675,10 @@ impl App {
         let base = column![layout]
             .push(rule::horizontal(1))
             .push(container(self.player_bar()).style(move |_| surface_style(surface)));
-        match self.playlist_picker().or_else(|| self.context_menu()) {
-            Some(menu) => stack![base, menu].into(),
-            None => base.into(),
-        }
+        // Always a stack, so opening a menu doesn't change the widget tree
+        // under it (which would reset every scroll position to the top).
+        let overlay: Element<'_, Msg> = self.playlist_picker().or_else(|| self.context_menu()).unwrap_or_else(|| space().into());
+        stack![base, overlay].into()
     }
 
     /// Only on a launch with nothing cached (first run, or after clearing the
@@ -2711,7 +2763,7 @@ impl App {
     /// it (left or right) closes it.
     fn context_menu(&self) -> Option<Element<'_, Msg>> {
         let m = self.menu.as_ref()?;
-        let t = self.tracks.get(&m.source)?.get(m.index)?;
+        let t = &m.track;
         let c = self.colors;
         let item = |label: String, action: MenuAction| {
             button(text(label).size(14))
@@ -2720,10 +2772,15 @@ impl App {
                 .style(hover_row(self.colors, false))
                 .on_press(Msg::MenuAction(action))
         };
-        let mut items = column![
-            item("Play".into(), MenuAction::Play(m.source.clone(), m.index)),
-            item("Add to queue".into(), MenuAction::AddToQueue(t.uri.clone())),
-        ];
+        let mut items = column![];
+        if let Some((source, index)) = &m.from {
+            items = items.push(item("Play".into(), MenuAction::Play(source.clone(), *index)));
+        }
+        items = items.push(item("Add to queue".into(), MenuAction::AddToQueue(t.uri.clone())));
+        // Where songs already play as radio, "Play" covers it.
+        if !m.from.as_ref().is_some_and(|(s, _)| plays_as_radio(s)) {
+            items = items.push(item("Start radio".into(), MenuAction::StartRadio(t.uri.clone())));
+        }
         if let Some(a) = &t.album {
             items = items.push(item(
                 "Go to album".into(),
@@ -2734,9 +2791,9 @@ impl App {
             let label = if t.artist_refs.len() == 1 { "Go to artist".into() } else { format!("Go to {}", a.name) };
             items = items.push(item(label, MenuAction::Go(View::Artist(a.id.clone()))));
         }
-        items = items.push(item("Add to playlist…".into(), MenuAction::AddToPlaylist(m.source.clone(), m.index)));
-        let removable = match &m.source {
-            Source::Playlist(id) => self.editable_playlists().any(|p| p.id == *id).then(|| id.clone()),
+        items = items.push(item("Add to playlist…".into(), MenuAction::AddToPlaylist(t.clone())));
+        let removable = match &m.from {
+            Some((Source::Playlist(id), _)) => self.editable_playlists().any(|p| p.id == *id).then(|| id.clone()),
             _ => None,
         };
         if let Some(id) = &removable {
@@ -2748,7 +2805,15 @@ impl App {
         items = items.push(item("Copy song link".into(), MenuAction::CopyLink(t.uri.clone())));
 
         const W: f32 = 230.0;
-        let rows = 4 + t.album.is_some() as usize + t.artist_refs.len() + removable.is_some() as usize;
+        // Play?, queue, radio?, album?, artists, playlist, remove?, copy link.
+        let rows = m.from.is_some() as usize
+            + 1
+            + !m.from.as_ref().is_some_and(|(s, _)| plays_as_radio(s)) as usize
+            + t.album.is_some() as usize
+            + t.artist_refs.len()
+            + 1
+            + removable.is_some() as usize
+            + 1;
         let h = rows as f32 * 32.0 + 12.0;
         // Keep the menu on screen: flip left/up near the right/bottom edges.
         let (win_w, win_h) = window_size();
@@ -3166,13 +3231,23 @@ impl App {
         }
 
         let surface = self.colors.surface;
+        // Collapsed, the scrollbar gets its own thin lane beside the covers
+        // (the sidebar widens by that much) instead of drawing over them.
+        let list = scrollable(list).height(Length::Fill);
+        let list = if collapsed {
+            list.direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::new().width(4).scroller_width(4).spacing(LIB_SCROLL_GAP),
+            ))
+        } else {
+            list
+        };
         container(
-            column![toggle, scrollable(list).height(Length::Fill)]
+            column![toggle, list]
                 .spacing(6)
                 .padding(8)
                 .align_x(if collapsed { Alignment::Center } else { Alignment::Start }),
         )
-        .width(if collapsed { LIB_COVER + 12.0 + 16.0 } else { 280.0 })
+        .width(if collapsed { LIB_COVER + 12.0 + 16.0 + 4.0 + LIB_SCROLL_GAP } else { 280.0 })
         .height(Length::Fill)
         .style(move |_| surface_style(surface))
         .into()
@@ -3957,6 +4032,8 @@ impl App {
         } else {
             artist_links(&now.artist_refs, &c, 14.0)
         };
+        // Right-click the cover for the song menu.
+        let cover = mouse_area(cover).on_right_press(Msg::OpenNowMenu);
         let mut col = column![
             text("Now playing").size(13).font(bold).color(c.fg_dim),
             space().height(4),
@@ -4832,6 +4909,8 @@ const THUMB: f32 = 40.0;
 
 /// Sidebar cover size.
 const LIB_COVER: f32 = 44.0;
+/// Gap between the collapsed library's covers and its scrollbar.
+const LIB_SCROLL_GAP: f32 = 4.0;
 
 /// Now-playing panel width, and how many upcoming songs it lists.
 const PANEL_W: f32 = 340.0;
