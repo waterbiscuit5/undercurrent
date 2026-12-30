@@ -129,6 +129,10 @@ enum View {
 #[derive(Debug, Clone)]
 enum MenuAction {
     Play(Source, usize),
+    /// Skip ahead to a song in the queue (entry uid).
+    SkipTo(String),
+    /// Take a song out of the queue (entry uid).
+    RemoveFromQueue(String),
     AddToQueue(String), // track uri
     /// Play just this song and let Spotify's autoplay follow it (track uri).
     StartRadio(String),
@@ -157,8 +161,10 @@ fn plays_as_radio(source: &Source) -> bool {
 struct Menu {
     track: Track,
     /// The list and position it was opened from; None for the now-playing
-    /// cover, which has no list to play from.
+    /// cover and the queue, which have no list to play from.
     from: Option<(Source, usize)>,
+    /// Its entry uid, when opened from the queue.
+    queued: Option<String>,
     at: Point,
 }
 
@@ -187,6 +193,8 @@ enum Msg {
     OpenMenu(Source, usize),
     /// Right-click on the now-playing cover.
     OpenNowMenu,
+    /// Right-clicked a song in the queue.
+    OpenQueueMenu(usize),
     CloseMenu,
     /// A menu choice (the menu closes after any of these).
     MenuAction(MenuAction),
@@ -560,6 +568,8 @@ struct App {
     cover: Option<(String, image::Handle)>,
     /// Upcoming songs (from Soloist's queue_changed).
     queue: Vec<QueueEntry>,
+    /// Songs taken out of the queue, to skip when their turn comes.
+    removals: Removals,
     /// Song the queue was last asked for, so we ask again when it changes.
     queue_for: String,
     /// The now-playing panel is shown unless hidden.
@@ -826,7 +836,7 @@ impl App {
                     C::PlayPause => if self.now.playing { r.pause() } else { r.resume() },
                     C::Play => r.resume(),
                     C::Pause => r.pause(),
-                    C::Next => r.next(),
+                    C::Next => return self.handle(Msg::Next),
                     C::Previous => r.prev(),
                     C::SeekBy(delta) => {
                         let pos = (self.now.current_position() as i64 + delta)
@@ -1215,12 +1225,19 @@ impl App {
             Msg::Key(ev) => return self.on_key(ev),
             Msg::OpenMenu(source, index) => {
                 if let Some(track) = self.tracks.get(&source).and_then(|l| l.get(index)).cloned() {
-                    self.menu = Some(Menu { track, from: Some((source, index)), at: cursor_position() });
+                    self.menu = Some(Menu { track, from: Some((source, index)), queued: None, at: cursor_position() });
                 }
             }
             Msg::OpenNowMenu => {
                 if let Some(track) = self.now.as_track() {
-                    self.menu = Some(Menu { track, from: None, at: cursor_position() });
+                    self.menu = Some(Menu { track, from: None, queued: None, at: cursor_position() });
+                }
+            }
+            Msg::OpenQueueMenu(index) => {
+                if let Some(q) = self.queue.get(index)
+                    && let Some(track) = q.track.clone()
+                {
+                    self.menu = Some(Menu { track, from: None, queued: Some(q.uid.clone()), at: cursor_position() });
                 }
             }
             Msg::CloseMenu => self.menu = None,
@@ -1228,6 +1245,20 @@ impl App {
                 self.menu = None;
                 match action {
                     MenuAction::Play(source, index) => return self.play_track(source, index),
+                    MenuAction::SkipTo(uid) => {
+                        // By uid: the queue may have moved while the menu was open.
+                        if let Some(n) = self.queue.iter().find(|q| q.uid == uid).map(|q| q.ahead) {
+                            return self.handle(Msg::SkipForward(n));
+                        }
+                    }
+                    MenuAction::RemoveFromQueue(uid) => {
+                        self.queue.retain(|q| q.uid != uid);
+                        self.removals.remove(uid);
+                        self.status = "Removed from queue".into();
+                        if let Some(r) = &self.remote {
+                            r.get_queue(QUEUE_LOOKAHEAD); // fill the gap at the end
+                        }
+                    }
                     MenuAction::AddToQueue(uri) => match &self.remote {
                         Some(r) => {
                             r.add_to_queue(&uri);
@@ -1390,6 +1421,7 @@ impl App {
             Msg::SkipForward(n) => {
                 // Soloist has no "skip to"; quick repeated skips land on the right song.
                 if let Some(r) = &self.remote {
+                    self.removals.passing(n);
                     for _ in 0..n {
                         r.next();
                     }
@@ -1480,11 +1512,7 @@ impl App {
                     if self.now.playing { r.pause() } else { r.resume() }
                 }
             }
-            Msg::Next => {
-                if let Some(r) = &self.remote {
-                    r.next();
-                }
-            }
+            Msg::Next => return self.handle(Msg::SkipForward(self.removals.to_next())),
             Msg::Prev => {
                 if let Some(r) = &self.remote {
                     r.prev();
@@ -1579,7 +1607,18 @@ impl App {
                     }
                     Some("queue_changed") => {
                         let upcoming: Vec<Value> = v["upcoming"].as_array().cloned().unwrap_or_default();
-                        self.queue = upcoming.iter().take(QUEUE_LEN as usize).filter_map(QueueEntry::parse).collect();
+                        let ids = upcoming.iter().map(|e| (entry_uid(e), e["item"]["uri"].as_str().unwrap_or_default().to_string()));
+                        let skip = self.removals.update(ids.collect(), &self.now.uri);
+                        self.queue = upcoming
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, e)| QueueEntry::parse(e, i + 1))
+                            .filter(|q| !self.removals.contains(&q.uid))
+                            .take(QUEUE_LEN as usize)
+                            .collect();
+                        if skip {
+                            let _ = self.handle(Msg::Next); // only sends commands
+                        }
                         let urls = self.queue.iter().filter_map(|q| q.cover.clone()).collect();
                         // The rest of the playlist, in order: all apps get for others' playlists.
                         let ahead: Vec<Track> = upcoming
@@ -1614,6 +1653,9 @@ impl App {
                 // New song: ask for the queue again (it moved on), and get the big cover.
                 if self.now.uri != self.queue_for {
                     self.queue_for = self.now.uri.clone();
+                    if self.removals.started(&self.now.uri) {
+                        let _ = self.handle(Msg::Next); // only sends commands
+                    }
                     if let Some(r) = &self.remote {
                         r.get_queue(QUEUE_LOOKAHEAD);
                     }
@@ -2776,6 +2818,10 @@ impl App {
         if let Some((source, index)) = &m.from {
             items = items.push(item("Play".into(), MenuAction::Play(source.clone(), *index)));
         }
+        if let Some(uid) = &m.queued {
+            items = items.push(item("Play".into(), MenuAction::SkipTo(uid.clone())));
+            items = items.push(item("Remove from queue".into(), MenuAction::RemoveFromQueue(uid.clone())));
+        }
         items = items.push(item("Add to queue".into(), MenuAction::AddToQueue(t.uri.clone())));
         // Where songs already play as radio, "Play" covers it.
         if !m.from.as_ref().is_some_and(|(s, _)| plays_as_radio(s)) {
@@ -2805,8 +2851,9 @@ impl App {
         items = items.push(item("Copy song link".into(), MenuAction::CopyLink(t.uri.clone())));
 
         const W: f32 = 230.0;
-        // Play?, queue, radio?, album?, artists, playlist, remove?, copy link.
-        let rows = m.from.is_some() as usize
+        // Play?, unqueue?, queue, radio?, album?, artists, playlist, remove?, copy link.
+        let rows = (m.from.is_some() || m.queued.is_some()) as usize
+            + m.queued.is_some() as usize
             + 1
             + !m.from.as_ref().is_some_and(|(s, _)| plays_as_radio(s)) as usize
             + t.album.is_some() as usize
@@ -4103,12 +4150,15 @@ impl App {
         ]
         .spacing(10)
         .align_y(Alignment::Center);
-        button(row)
-            .width(Length::Fill)
-            .padding([4, 6])
-            .style(hover_row(c, false))
-            .on_press(Msg::SkipForward(index + 1))
-            .into()
+        mouse_area(
+            button(row)
+                .width(Length::Fill)
+                .padding([4, 6])
+                .style(hover_row(c, false))
+                .on_press(Msg::SkipForward(q.ahead)),
+        )
+        .on_right_press(Msg::OpenQueueMenu(index))
+        .into()
     }
 
     fn player_bar(&self) -> Element<'_, Msg> {
@@ -4923,19 +4973,82 @@ const QUEUE_LOOKAHEAD: u32 = 80;
 /// How long the panel colour takes to fade to a new song's.
 const TINT_FADE_MS: u64 = 700;
 
+/// Soloist's id for a queue entry; the same song queued twice has two.
+fn entry_uid(v: &Value) -> String {
+    v["uid"].as_str().or_else(|| v["item"]["uri"].as_str()).unwrap_or_default().to_string()
+}
+
+/// Songs taken out of the queue. Soloist can't remove one, so we hide them and
+/// skip each when its turn comes (while Undercurrent is running).
+#[derive(Default)]
+struct Removals {
+    /// Everything upcoming as Soloist last told us: (uid, uri).
+    upcoming: Vec<(String, String)>,
+    removed: HashSet<String>,
+    /// A removed song (uri) that just left the front of the queue: it's about
+    /// to play, or already is.
+    due: Option<String>,
+}
+
+impl Removals {
+    fn remove(&mut self, uid: String) {
+        self.removed.insert(uid);
+    }
+
+    fn contains(&self, uid: &str) -> bool {
+        self.removed.contains(uid)
+    }
+
+    /// Skips needed to reach the next song that wasn't removed.
+    fn to_next(&self) -> usize {
+        1 + self.upcoming.iter().take_while(|(uid, _)| self.contains(uid)).count()
+    }
+
+    /// We're skipping `n` songs ahead: removed ones on the way are dealt with.
+    fn passing(&mut self, n: usize) {
+        for (uid, _) in self.upcoming.drain(..n.min(self.upcoming.len())) {
+            self.removed.remove(&uid);
+        }
+    }
+
+    /// Soloist's queue changed. True if a removed song is now playing.
+    fn update(&mut self, upcoming: Vec<(String, String)>, playing: &str) -> bool {
+        let still: HashSet<&String> = upcoming.iter().map(|(uid, _)| uid).collect();
+        if let Some((uid, uri)) = self.upcoming.first()
+            && self.removed.contains(uid)
+            && !still.contains(uid)
+        {
+            self.due = Some(uri.clone());
+        }
+        self.removed.retain(|uid| still.contains(uid));
+        self.upcoming = upcoming;
+        self.due.take_if(|uri| uri == playing).is_some()
+    }
+
+    /// A new song started. True if it's one that was removed.
+    fn started(&mut self, playing: &str) -> bool {
+        self.due.take().is_some_and(|uri| uri == playing)
+    }
+}
+
 /// An upcoming song in Soloist's queue.
 #[derive(Debug, Clone)]
 struct QueueEntry {
+    uid: String,
+    /// Skips it takes to get here (removed songs before it count too).
+    ahead: usize,
     title: String,
     artists: String,
     cover: Option<String>,
     /// "queue" (you added it), "context" (the album/playlist playing) or
     /// "autoplay" (Spotify's similar songs once that runs out).
     source: String,
+    /// For the song menu; None for things that aren't songs (e.g. episodes).
+    track: Option<Track>,
 }
 
 impl QueueEntry {
-    fn parse(v: &Value) -> Option<Self> {
+    fn parse(v: &Value, ahead: usize) -> Option<Self> {
         let item = &v["item"];
         let deco = &item["decorations"];
         let artists: Vec<&str> = deco["creators"]
@@ -4945,10 +5058,13 @@ impl QueueEntry {
             .filter_map(|a| a["entity"]["decorations"]["identity"]["name"].as_str())
             .collect();
         Some(Self {
+            uid: entry_uid(v),
+            ahead,
             title: deco["identity"]["name"].as_str()?.to_string(),
             artists: artists.join(", "),
             cover: cover_of(item, "small"),
             source: v["source"].as_str().unwrap_or("context").to_string(),
+            track: track_from_queue(item),
         })
     }
 }
@@ -5213,6 +5329,53 @@ mod link_tests {
         assert!(why("Spotify is rate-limiting this (/me) for another 4 min").ends_with("4 min"));
         assert!(why("503 Service Unavailable on /me: no details").contains("having trouble"));
         assert_eq!(why("loading the album: 404 Not Found on /albums/x: no details"), "Spotify couldn't find it");
+    }
+
+    #[test]
+    fn removed_songs_get_skipped() {
+        // Entries are (uid, song).
+        let q = |ids: &[(&str, &str)]| ids.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+        let (r1, r2, x) = (("1", "r"), ("2", "s"), ("3", "x"));
+
+        // Queue update first, then the song change.
+        let mut m = Removals::default();
+        assert!(!m.update(q(&[r1, x]), "now"));
+        assert_eq!(m.to_next(), 1);
+        m.remove("1".into());
+        assert_eq!(m.to_next(), 2, "Next jumps over it");
+        assert!(!m.update(q(&[x]), "now"));
+        assert!(m.started("r"));
+        assert!(!m.started("r"), "only once: playing it later on purpose works");
+
+        // Song change first, then the queue update; two removed in a row.
+        let mut m = Removals::default();
+        m.update(q(&[r1, r2, x]), "now");
+        m.remove("1".into());
+        m.remove("2".into());
+        assert!(!m.started("r"));
+        assert!(m.update(q(&[r2, x]), "r"));
+        assert_eq!(m.to_next(), 2);
+        m.passing(2);
+        assert!(!m.update(q(&[]), "x"));
+
+        // Same song queued twice, one removed: the other still plays.
+        let mut m = Removals::default();
+        m.update(q(&[("1", "r"), ("2", "r"), x]), "now");
+        m.remove("2".into());
+        assert!(!m.update(q(&[("2", "r"), x]), "now"));
+        assert!(!m.started("r"));
+        assert!(m.update(q(&[x]), "r"));
+
+        // Jumping past a removed song, or playing something else, forgets it.
+        let mut m = Removals::default();
+        m.update(q(&[x, r1, r2]), "now");
+        m.remove("1".into());
+        m.passing(3);
+        assert!(!m.update(q(&[]), "s"));
+        m.update(q(&[x, r1]), "now");
+        m.remove("1".into());
+        assert!(!m.update(q(&[x]), "other"));
+        assert!(!m.started("r"));
     }
 
     #[test]

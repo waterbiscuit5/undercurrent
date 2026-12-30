@@ -85,8 +85,8 @@ with `--setup`.
 - Add albums and other people's playlists to your library from their page
 - ♥ to like a song in one click; + to add it to playlists or take it out
 - Now-playing panel with a big cover and the queue, tinted by the cover's color
-- Right-click menu on songs: play, add to queue, add to or remove from playlists,
-  go to album/artist, copy link
+- Right-click menu on songs, including in the queue: play, add to or remove from
+  the queue and playlists, go to album/artist, copy link
 - DJ
 - Media keys, headphone buttons and your system's now-playing controls
 - Keyboard: Space play/pause, Ctrl+F search, Alt+← or the mouse back button to go back
